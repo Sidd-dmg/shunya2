@@ -13,6 +13,7 @@
 #include "link_test.h"
 #include "diagnostics.h"
 #include "time_service.h"
+#include "crash_recovery.h"
 #include "display_protocol.h"
 #include <WiFi.h>
 #include <Arduino.h>
@@ -44,6 +45,7 @@ void setup() {
     provServiceName = "Shunya " + WiFi.macAddress();
 
     persistenceBegin();
+    crashRecoveryCheck();
     loadNodesFromEEPROM();
     /* A restored node has no sample age yet. Stamp it so the age display
      * starts at this boot. Rules ignore it until the sensor reports. */
@@ -89,5 +91,6 @@ void setup() {
 }
 
 void loop() {
+    crashRecoveryTick();
     vTaskDelay(pdMS_TO_TICKS(1000));
 }

@@ -1417,6 +1417,13 @@ record is 20 bytes: identity, last temperature, humidity, and battery. LQI is
 not stored. `lastSeen` is set to boot time when the table is loaded, so age
 after a reboot starts at zero until the next report.
 
+Stored data is checked at every boot. An impossible mode, relay state, rule,
+sensor reading or sleep interval is reset on its own and the rest is kept. If
+the gateway crashes three times in a row, all settings are erased but paired
+sensors stay. Either way status carries `storage_reset`: 1 mode, 2 relay
+states, 4 rules, 8 sleep interval, 16 sensor table, 32 crash loop. Send the
+settings again when it appears.
+
 S3 flash map: [`partitions_16mb_3mb_ota_spiffs.csv`](partitions_16mb_3mb_ota_spiffs.csv).
 Zigbee images use [`partitions_zigbee.csv`](partitions_zigbee.csv).
 

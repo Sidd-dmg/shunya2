@@ -6,6 +6,13 @@
 #include <Arduino.h>
 #include <cstring>
 #include "schedule_logic.h"
+#include "stored_data_check.h"
+
+static uint8_t s_repairs;
+
+uint8_t persistenceRepairs(void) {
+    return s_repairs;
+}
 
 #if !defined(TEST_EEPROM_H)
 #include <nvs.h>
@@ -119,6 +126,41 @@ void initializeQueueConfig(void) {
     memset(queueConfig.steps, 0, sizeof(queueConfig.steps));
 }
 
+/* Drops records with no usable identity and blanks impossible readings. A
+ * dropped sensor that the hub still knows is restored from its node list. */
+static void sanitizeNodes(void) {
+    uint8_t kept = 0;
+    bool changed = false;
+    uint32_t seenIds = 0;
+    for (uint8_t i = 0; i < nodeCount; ++i) {
+        NodeInfo node = nodes[i];
+        if (node.nodeId < 1 || node.nodeId > MAX_NODES || (seenIds & (1UL << node.nodeId))) {
+            changed = true;
+            continue;
+        }
+        seenIds |= 1UL << node.nodeId;
+        if (!storedTemperatureValid(node.lastTemperature)) {
+            node.lastTemperature = 0;
+            changed = true;
+        }
+        if (!storedHumidityValid(node.lastHumidity)) {
+            node.lastHumidity = 0;
+            changed = true;
+        }
+        if (!storedBatteryValid(node.batteryPercent)) {
+            node.batteryPercent = BATTERY_PCT_UNKNOWN;
+            changed = true;
+        }
+        nodes[kept++] = node;
+    }
+    nodeCount = kept;
+    if (changed) {
+        s_repairs |= STORAGE_RESET_SENSORS;
+        Serial.println("Stored sensor data was invalid; repaired");
+        saveNodesToEEPROM();
+    }
+}
+
 static int nodeRecordSize(uint8_t version) {
     return version >= 3 ? EEPROM_NODE_RECORD_V3_SIZE : EEPROM_NODE_RECORD_SIZE;
 }
@@ -152,11 +194,13 @@ void loadNodesFromEEPROM(void) {
             if (marker.version != EEPROM_NODES_SCHEMA_VERSION) {
                 saveNodesToEEPROM();
             }
+            sanitizeNodes();
             return;
         }
         /* A recognized marker with an invalid count/CRC is a torn write,
          * not permission to resurrect stale legacy records. */
         nodeCount = 0;
+        s_repairs |= STORAGE_RESET_SENSORS;
         Serial.println("Node schema corrupt; resetting node table");
         saveNodesToEEPROM();
         return;
@@ -174,6 +218,7 @@ void loadNodesFromEEPROM(void) {
      * marker from reviving records that the user later forgot. */
     EEPROM.write(EEPROM_NODE_COUNT_ADDR, 0);
     commitEeprom();
+    sanitizeNodes();
 }
 
 void saveNodesToEEPROM(void) {
@@ -268,31 +313,49 @@ void saveAutomationConfig(void) {
 
 void loadAutomationConfig(void) {
     int addr = EEPROM_AUTO_RULES_ADDR;
-    uint8_t activeRules = EEPROM.read(addr++);
-    if (activeRules > MAX_AUTO_RULES) {
-        initializeAutomationRules();
-        return;
-    }
+    const uint8_t stored = EEPROM.read(addr++);
     initializeAutomationRules();
-    for (int i = 0; i < activeRules && i < MAX_AUTO_RULES; i++) {
-        autoRules[i].nodeId = EEPROM.read(addr++);
-        autoRules[i].relayId = EEPROM.read(addr++);
-        autoRules[i].enabled = EEPROM.read(addr++) == 1;
-        autoRules[i].useTempControl = EEPROM.read(addr++) == 1;
-        autoRules[i].useHumControl = EEPROM.read(addr++) == 1;
-        autoRules[i].logicOR = EEPROM.read(addr++) == 1;
-        EEPROM.get(addr, autoRules[i].tempMin);
-        addr += sizeof(float);
-        EEPROM.get(addr, autoRules[i].tempMax);
-        addr += sizeof(float);
-        EEPROM.get(addr, autoRules[i].humMin);
-        addr += sizeof(float);
-        EEPROM.get(addr, autoRules[i].humMax);
-        addr += sizeof(float);
-        autoRules[i].lastState = EEPROM.read(addr++) == 1;
-        if (autoRules[i].nodeId > MAX_NODES || autoRules[i].relayId > RELAY_COUNT || autoRules[i].relayId == 0) {
-            autoRules[i].enabled = false;
+    if (stored == 0xFF) {
+        return; /* blank */
+    }
+    bool damaged = stored > MAX_AUTO_RULES;
+    uint8_t kept = 0;
+    for (int i = 0; !damaged && i < stored; i++) {
+        const uint8_t node = EEPROM.read(addr++);
+        const uint8_t relay = EEPROM.read(addr++);
+        const uint8_t enabled = EEPROM.read(addr++);
+        const uint8_t useTemp = EEPROM.read(addr++);
+        const uint8_t useHum = EEPROM.read(addr++);
+        const uint8_t logicOr = EEPROM.read(addr++);
+        float bounds[4];
+        for (float &bound : bounds) {
+            EEPROM.get(addr, bound);
+            addr += sizeof(float);
         }
+        addr++; /* the saved on/off state: relays start off, so rules do too */
+        if (!storedRuleValid(node, relay, enabled, useTemp, useHum, logicOr, bounds[0],
+                             bounds[1], bounds[2], bounds[3], MAX_NODES, RELAY_COUNT)) {
+            s_repairs |= STORAGE_RESET_RULES;
+            continue;
+        }
+        AutomationRule &rule = autoRules[kept++];
+        rule.nodeId = node;
+        rule.relayId = relay;
+        rule.enabled = true;
+        rule.useTempControl = useTemp == 1;
+        rule.useHumControl = useHum == 1;
+        rule.logicOR = logicOr == 1;
+        rule.tempMin = bounds[0];
+        rule.tempMax = bounds[1];
+        rule.humMin = bounds[2];
+        rule.humMax = bounds[3];
+    }
+    if (damaged) {
+        s_repairs |= STORAGE_RESET_RULES;
+    }
+    if (s_repairs & STORAGE_RESET_RULES) {
+        Serial.println("Invalid automation rules removed");
+        saveAutomationConfig();
     }
 }
 
@@ -388,6 +451,11 @@ void loadSensorSleep(void) {
         return;
     }
     sensorSleepSec = shunya_clamp_sleep_sec(seconds);
+    if (sensorSleepSec != seconds) {
+        s_repairs |= STORAGE_RESET_SLEEP;
+        sensorSleepSec = SENSOR_SLEEP_DEFAULT_S;
+        saveSensorSleep();
+    }
 }
 
 void applySensorSleep(uint16_t seconds) {
@@ -399,7 +467,23 @@ void applySensorSleep(uint16_t seconds) {
 void loadConfigFromEEPROM(void) {
     operationMode = EEPROM.read(EEPROM_MODE_ADDR);
     if (operationMode > MODE_HYBRID) {
+        if (operationMode != 0xFF) {
+            s_repairs |= STORAGE_RESET_MODE;
+        }
         operationMode = MODE_MANUAL;
+        EEPROM.write(EEPROM_MODE_ADDR, operationMode);
+        commitEeprom();
+    }
+    for (int i = 0; i < RELAY_COUNT; i++) {
+        if (!storedSwitchValid(EEPROM.read(EEPROM_MANUAL_RELAYS_ADDR + i))) {
+            /* One bad byte makes the set untrustworthy: all off. */
+            for (int j = 0; j < RELAY_COUNT; j++) {
+                EEPROM.write(EEPROM_MANUAL_RELAYS_ADDR + j, 0);
+            }
+            commitEeprom();
+            s_repairs |= STORAGE_RESET_RELAY_STATES;
+            break;
+        }
     }
     /* Saved relay states belong to Manual mode. Energising them in any other
      * mode leaves outputs on that nothing will switch off. */
@@ -416,6 +500,19 @@ void loadConfigFromEEPROM(void) {
             digitalWrite(relayPins[i], relayStates[i] ? HIGH : LOW);
         }
     }
+}
+
+void persistenceFlushSettings(void) {
+    /* Two spans around the paired-sensor table. Erased bytes read as blank to
+     * this and earlier firmware, so a rollback stays safe. */
+    for (int i = EEPROM_MODE_ADDR; i < EEPROM_NODES_SCHEMA_ADDR; i++) {
+        EEPROM.write(i, 0xFF);
+    }
+    for (int i = EEPROM_SCHEDULE_ADDR; i < EEPROM_SIZE; i++) {
+        EEPROM.write(i, 0xFF);
+    }
+    commitEeprom();
+    s_repairs |= STORAGE_RESET_CRASH_LOOP;
 }
 
 void eepromFlushAll(void) {

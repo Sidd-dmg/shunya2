@@ -7,6 +7,7 @@
 #include "diagnostics.h"
 #include "relay_control.h"
 #include "time_service.h"
+#include "persistence.h"
 #include "mode_engine.h"
 #include "schedule_logic.h"
 #include <WiFi.h>
@@ -190,6 +191,10 @@ static bool buildAndPublishStatus(void) {
         node["ieee"] = ieeeStr;
     }
     xSemaphoreGive(nodesMutex);
+    /* Non-zero means stored data was reset at this boot: resend settings. */
+    if (persistenceRepairs() != 0) {
+        doc["storage_reset"] = persistenceRepairs();
+    }
     doc["time_valid"] = timeIsValid();
     if (timeIsValid()) {
         doc["rtc_age_sec"] = timeSecondsSinceRtc();

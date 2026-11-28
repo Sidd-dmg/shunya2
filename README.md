@@ -794,8 +794,25 @@ has been read; status reports `time_valid`.
 ```
 
 The value is local time (IST). A Unix time in seconds is also accepted. While
-the gateway has internet it also corrects the RTC from NTP every hour. The HMI
-supports a PCF85063A (address 0x51) or a DS3231 / DS1307 (0x68).
+the gateway has internet it also corrects the RTC from NTP every hour.
+
+The RTC is a **DS1307** on the HMI board:
+
+| HMI I2C header H1 | DS1307 |
+|---|---|
+| VCC | VCC (5 V) |
+| GND | GND |
+| SDA | SDA |
+| SCL | SCL |
+
+- Set jumper **H2 to 5V**. The DS1307 needs 4.5-5.5 V; at 3.3 V it keeps time
+  but ignores the bus. H1 is behind a level shifter, so the ESP32 stays at 3.3 V.
+- Fit a 3 V backup cell on VBAT. A bare chip with no cell needs VBAT grounded.
+- The chip needs its own 32.768 kHz, 12.5 pF crystal.
+- The HMI runs the shared I2C bus (touch included) at 100 kHz, the DS1307 limit.
+- The time counts as valid only after the firmware has set it once, so a new
+  chip or a replaced cell waits for NTP or `set_time`.
+
 
 ### Pairing
 

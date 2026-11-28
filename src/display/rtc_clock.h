@@ -5,9 +5,9 @@
 #include <stdint.h>
 
 /* The battery-backed RTC on the panel's I2C bus. It keeps UTC.
- * Supports PCF85063A (0x51) and DS3231 / DS1307 (0x68). */
+ * DS1307 only; see rtc_clock.cpp for wiring. */
 
-/* Call after the panel has installed the I2C driver. */
+/* Call after the panel has installed the I2C driver. Slows the bus to 100 kHz. */
 bool rtcClockBegin();
 /* False if there is no RTC, the bus fails, or the RTC lost its time. */
 bool rtcClockRead(uint32_t &utcEpoch);

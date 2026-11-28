@@ -1,34 +1,70 @@
 #include "rtc_clock.h"
+#include "waveshare_panel.h"
 
 #include <Arduino.h>
 #include <driver/i2c.h>
 #include <freertos/FreeRTOS.h>
+#include <cstring>
 #include <time.h>
+
+/* DS1307 (Maxim datasheet rev 121906).
+ *
+ * Wiring on the ESP32-S3-Touch-LCD-7: I2C header H1 (VCC, GND, SDA, SCL), which
+ * sits behind a level shifter. Jumper H2 must select 5V: the DS1307 needs
+ * 4.5-5.5 V and ignores the bus while VCC is below 1.25 x its battery voltage.
+ *
+ * The chip runs in standard mode only, 100 kHz, while the panel library starts
+ * the shared bus at 400 kHz. */
 
 namespace {
 
-/* Shared with the GT911 touch controller and CH422G expander (SDA 8, SCL 9).
- * The driver serialises transactions on the port, so any task may call. */
+/* Shared with the GT911 touch controller and CH422G expander. The driver
+ * serialises transactions on the port, so any task may call. */
 constexpr i2c_port_t RTC_PORT = I2C_NUM_0;
-constexpr uint8_t PCF85063_ADDRESS = 0x51;
-constexpr uint8_t DS3231_ADDRESS = 0x68;
+constexpr int RTC_SDA_GPIO = 8;
+constexpr int RTC_SCL_GPIO = 9;
+constexpr uint32_t BUS_HZ = 100000;
+constexpr uint8_t DS1307_ADDRESS = 0x68;
 constexpr TickType_t RTC_TIMEOUT = pdMS_TO_TICKS(50);
 
-enum class Chip : uint8_t { none, pcf85063, ds3231 };
-Chip s_chip = Chip::none;
+/* Registers 00h-06h are the time, 07h is control, 08h-3Fh battery-backed RAM. */
+constexpr size_t TIME_BYTES = 7;
+constexpr size_t CONTROL_INDEX = 7;
+constexpr size_t SIGNATURE_INDEX = 8;
+constexpr size_t SIGNATURE_BYTES = 4;
+constexpr size_t BLOCK_BYTES = SIGNATURE_INDEX + SIGNATURE_BYTES;
+constexpr uint8_t CLOCK_HALT = 0x80;  /* seconds, bit 7 */
+constexpr uint8_t TWELVE_HOUR = 0x40; /* hours, bit 6 */
 
-bool readRegisters(uint8_t address, uint8_t reg, uint8_t *out, size_t length) {
-    return i2c_master_write_read_device(RTC_PORT, address, &reg, 1, out, length,
-                                        RTC_TIMEOUT) == ESP_OK;
+/* Register contents are undefined at first power-up, so a plausible time alone
+ * proves nothing. This is written with the time and is lost with the battery. */
+constexpr uint8_t SIGNATURE[SIGNATURE_BYTES] = {'S', 'H', 'N', 'Y'};
+
+bool s_bus_ready;
+bool s_present;
+bool s_reported_unset;
+
+bool slowBusDown() {
+    if (s_bus_ready) return true;
+    i2c_config_t config = {};
+    config.mode = I2C_MODE_MASTER;
+    config.sda_io_num = RTC_SDA_GPIO;
+    config.scl_io_num = RTC_SCL_GPIO;
+    config.sda_pullup_en = GPIO_PULLUP_ENABLE;
+    config.scl_pullup_en = GPIO_PULLUP_ENABLE;
+    config.master.clk_speed = BUS_HZ;
+    /* Touch is read from inside the LVGL task, under this lock. */
+    if (!waveshareLvglLock(1000)) return false;
+    s_bus_ready = i2c_param_config(RTC_PORT, &config) == ESP_OK;
+    waveshareLvglUnlock();
+    return s_bus_ready;
 }
 
-bool writeRegisters(uint8_t address, uint8_t reg, const uint8_t *data, size_t length) {
-    uint8_t buffer[8];
-    if (length + 1 > sizeof(buffer)) return false;
-    buffer[0] = reg;
-    memcpy(buffer + 1, data, length);
-    return i2c_master_write_to_device(RTC_PORT, address, buffer, length + 1,
-                                      RTC_TIMEOUT) == ESP_OK;
+bool readBlock(uint8_t *out, size_t length) {
+    const uint8_t start = 0x00;
+    /* One burst: the DS1307 latches the time at the START condition. */
+    return i2c_master_write_read_device(RTC_PORT, DS1307_ADDRESS, &start, 1, out, length,
+                                        RTC_TIMEOUT) == ESP_OK;
 }
 
 constexpr bool bcdValid(uint8_t value) { return (value & 0x0F) <= 9 && (value >> 4) <= 9; }
@@ -53,63 +89,51 @@ static_assert(fromBcd(toBcd(59)) == 59 && toBcd(23) == 0x23, "BCD");
 }  // namespace
 
 bool rtcClockBegin() {
-    uint8_t probe = 0;
-    if (readRegisters(PCF85063_ADDRESS, 0x00, &probe, 1)) {
-        s_chip = Chip::pcf85063;
-        /* 24-hour mode, oscillator running. */
-        const uint8_t control = (uint8_t)(probe & ~0x22);
-        if (control != probe) writeRegisters(PCF85063_ADDRESS, 0x00, &control, 1);
-        Serial.println("RTC: PCF85063 at 0x51");
-    } else if (readRegisters(DS3231_ADDRESS, 0x00, &probe, 1)) {
-        s_chip = Chip::ds3231;
-        Serial.println("RTC: DS3231/DS1307 at 0x68");
-    } else {
-        s_chip = Chip::none;
-        Serial.println("RTC: none found at 0x51 or 0x68");
+    uint8_t seconds = 0;
+    const bool present = slowBusDown() && readBlock(&seconds, 1);
+    if (present && !s_present) {
+        Serial.println("RTC: DS1307 at 0x68, bus 100 kHz");
+    } else if (!present) {
+        static bool reported;
+        if (!reported) {
+            Serial.println("RTC: no DS1307 answer at 0x68. Check wiring and that "
+                           "jumper H2 selects 5V");
+            reported = true;
+        }
     }
-    return s_chip != Chip::none;
+    s_present = present;
+    return present;
 }
 
 bool rtcClockRead(uint32_t &utcEpoch) {
-    if (s_chip == Chip::none && !rtcClockBegin()) return false;
+    if (!s_present && !rtcClockBegin()) return false;
 
-    uint8_t raw[7];
-    int second, minute, hour, day, month, year;
-    if (s_chip == Chip::pcf85063) {
-        if (!readRegisters(PCF85063_ADDRESS, 0x04, raw, sizeof(raw))) return false;
-        if (raw[0] & 0x80) return false; /* oscillator stopped: time was lost */
-        const uint8_t fields[6] = {(uint8_t)(raw[0] & 0x7F), (uint8_t)(raw[1] & 0x7F),
-                                   (uint8_t)(raw[2] & 0x3F), (uint8_t)(raw[3] & 0x3F),
-                                   (uint8_t)(raw[5] & 0x1F), raw[6]};
-        for (uint8_t value : fields) {
-            if (!bcdValid(value)) return false;
-        }
-        second = fromBcd(fields[0]);
-        minute = fromBcd(fields[1]);
-        hour = fromBcd(fields[2]);
-        day = fromBcd(fields[3]);
-        month = fromBcd(fields[4]);
-        year = 2000 + fromBcd(fields[5]);
-    } else {
-        uint8_t status = 0;
-        if (!readRegisters(DS3231_ADDRESS, 0x00, raw, sizeof(raw)) ||
-            !readRegisters(DS3231_ADDRESS, 0x0F, &status, 1)) {
-            return false;
-        }
-        /* DS3231 oscillator-stop flag, DS1307 clock-halt bit, 12-hour mode. */
-        if ((status & 0x80) || (raw[0] & 0x80) || (raw[2] & 0x40)) return false;
-        const uint8_t fields[6] = {raw[0], raw[1], (uint8_t)(raw[2] & 0x3F), raw[4],
-                                   (uint8_t)(raw[5] & 0x1F), raw[6]};
-        for (uint8_t value : fields) {
-            if (!bcdValid(value)) return false;
-        }
-        second = fromBcd(fields[0]);
-        minute = fromBcd(fields[1]);
-        hour = fromBcd(fields[2]);
-        day = fromBcd(fields[3]);
-        month = fromBcd(fields[4]);
-        year = 2000 + fromBcd(fields[5]);
+    uint8_t block[BLOCK_BYTES];
+    if (!readBlock(block, sizeof(block))) {
+        s_present = false;
+        return false;
     }
+    if ((block[0] & CLOCK_HALT) || (block[2] & TWELVE_HOUR) ||
+        memcmp(block + SIGNATURE_INDEX, SIGNATURE, SIGNATURE_BYTES) != 0) {
+        if (!s_reported_unset) {
+            Serial.println("RTC: time not set (new chip or flat battery)");
+            s_reported_unset = true;
+        }
+        return false;
+    }
+
+    /* seconds, minutes, hours, day of week, date, month, year */
+    const uint8_t fields[6] = {block[0], block[1], (uint8_t)(block[2] & 0x3F), block[4],
+                               block[5], block[6]};
+    for (uint8_t value : fields) {
+        if (!bcdValid(value)) return false;
+    }
+    const int second = fromBcd(fields[0]);
+    const int minute = fromBcd(fields[1]);
+    const int hour = fromBcd(fields[2]);
+    const int day = fromBcd(fields[3]);
+    const int month = fromBcd(fields[4]);
+    const int year = 2000 + fromBcd(fields[5]);
     if (second > 59 || minute > 59 || hour > 23 || day < 1 || day > 31 ||
         month < 1 || month > 12 || year < 2025) {
         return false;
@@ -120,29 +144,31 @@ bool rtcClockRead(uint32_t &utcEpoch) {
 }
 
 bool rtcClockWrite(uint32_t utcEpoch) {
-    if (s_chip == Chip::none && !rtcClockBegin()) return false;
+    if (!s_present && !rtcClockBegin()) return false;
 
     const time_t value = (time_t)utcEpoch;
     struct tm info;
     gmtime_r(&value, &info);
     if (info.tm_year < 125 || info.tm_year > 199) return false; /* 2025..2099 */
 
-    const uint8_t second = toBcd(info.tm_sec);
-    const uint8_t minute = toBcd(info.tm_min);
-    const uint8_t hour = toBcd(info.tm_hour);
-    const uint8_t day = toBcd(info.tm_mday);
-    const uint8_t month = toBcd(info.tm_mon + 1);
-    const uint8_t year = toBcd(info.tm_year - 100);
-    if (s_chip == Chip::pcf85063) {
-        /* seconds, minutes, hours, days, weekdays, months, years */
-        const uint8_t data[7] = {second, minute, hour, day, (uint8_t)info.tm_wday, month, year};
-        return writeRegisters(PCF85063_ADDRESS, 0x04, data, sizeof(data));
-    }
-    /* seconds, minutes, hours, weekday (1-7), date, month, year */
-    const uint8_t data[7] = {second, minute, hour, (uint8_t)(info.tm_wday + 1), day, month, year};
-    if (!writeRegisters(DS3231_ADDRESS, 0x00, data, sizeof(data))) return false;
-    uint8_t status = 0;
-    if (!readRegisters(DS3231_ADDRESS, 0x0F, &status, 1)) return false;
-    status &= (uint8_t)~0x80; /* the time is trustworthy again */
-    return writeRegisters(DS3231_ADDRESS, 0x0F, &status, 1);
+    /* Register address, then everything in one burst: writing the seconds
+     * restarts the divider, and the rest must follow within a second. CH = 0
+     * starts the oscillator and bit 6 of the hours = 0 selects 24-hour. */
+    uint8_t message[1 + BLOCK_BYTES] = {0x00};
+    uint8_t *block = message + 1;
+    block[0] = toBcd(info.tm_sec);
+    block[1] = toBcd(info.tm_min);
+    block[2] = toBcd(info.tm_hour);
+    block[3] = (uint8_t)(info.tm_wday + 1); /* 1-7 */
+    block[4] = toBcd(info.tm_mday);
+    block[5] = toBcd(info.tm_mon + 1);
+    block[6] = toBcd(info.tm_year - 100);
+    block[CONTROL_INDEX] = 0x00; /* square-wave output off */
+    memcpy(block + SIGNATURE_INDEX, SIGNATURE, SIGNATURE_BYTES);
+    static_assert(CONTROL_INDEX == TIME_BYTES, "control follows the time");
+
+    const bool written = i2c_master_write_to_device(RTC_PORT, DS1307_ADDRESS, message,
+                                                    sizeof(message), RTC_TIMEOUT) == ESP_OK;
+    if (written) s_reported_unset = false;
+    return written;
 }

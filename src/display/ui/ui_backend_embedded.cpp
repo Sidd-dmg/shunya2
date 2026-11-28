@@ -29,3 +29,7 @@ extern "C" uint16_t uiBackendSendCommand(uint8_t type, const void *payload, uint
 extern "C" uint32_t uiBackendMillis(void) {
     return millis();
 }
+
+extern "C" bool uiBackendGetProgram(display_program_t *program, uint32_t *age_ms) {
+    return program && age_ms && displayStateGetProgram(*program, *age_ms);
+}

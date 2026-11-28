@@ -94,6 +94,8 @@ class Broker:
                 device["status"] = payload
                 device["seen_at"] = time.time()
                 event = {"type": "status", "prefix": prefix, "payload": payload}
+            elif message.topic.endswith("/status") and "command_error" in payload:
+                event = {"type": "command_error", "prefix": prefix, "payload": payload}
             elif message.topic.endswith("/status") and "link_test" in payload:
                 event = {"type": "link_test", "prefix": prefix, "payload": payload}
             elif message.topic.endswith("/event_log"):

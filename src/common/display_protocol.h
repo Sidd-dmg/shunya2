@@ -37,6 +37,12 @@ typedef enum {
     DISPLAY_MSG_WIFI_PROV = 0x09,
     /* Ask the peer to repeat its last frame. Sent once when a CRC fails. */
     DISPLAY_MSG_LINK_RETRY = 0x0A,
+    /* Added for gateway 4.4.0 / HMI 1.4.0. Older firmware ignores them, so the
+     * protocol version and the snapshot layout are unchanged. */
+    DISPLAY_MSG_RTC_REQUEST = 0x0B, /* gateway -> HMI, no payload */
+    DISPLAY_MSG_RTC_TIME = 0x0C,    /* HMI -> gateway, display_rtc_time_t */
+    DISPLAY_MSG_RTC_SET = 0x0D,     /* gateway -> HMI, uint32_t UTC seconds */
+    DISPLAY_MSG_PROGRAM = 0x0E,     /* gateway -> HMI, display_program_t */
 
     DISPLAY_CMD_RELAY = 0x20,
     DISPLAY_CMD_MODE = 0x21,
@@ -149,6 +155,12 @@ _Static_assert(sizeof(display_snapshot_t) <= DISPLAY_PROTO_MAX_PAYLOAD,
                "display snapshot exceeds protocol payload");
 #endif
 
+/* Shipped screens accept a snapshot only at exactly this size, and the two
+ * boards update separately. Send new data in a new message type instead. */
+#ifdef __cplusplus
+static_assert(sizeof(display_snapshot_t) == 737, "snapshot layout is frozen");
+#endif
+
 typedef struct __attribute__((packed)) {
     uint16_t request_seq;
     uint8_t status;
@@ -173,6 +185,33 @@ typedef struct __attribute__((packed)) {
     char name[32];
     char payload[160];
 } display_wifi_prov_t;
+
+#define DISPLAY_MAX_WINDOWS 20u
+
+typedef struct __attribute__((packed)) {
+    uint8_t valid;
+    uint32_t utc_epoch;
+} display_rtc_time_t;
+
+typedef struct __attribute__((packed)) {
+    uint8_t relay_mask;
+    uint16_t on_min;
+    uint16_t off_min;
+} display_window_t;
+
+/* The daily schedule and Hybrid ownership, which the snapshot cannot carry. */
+typedef struct __attribute__((packed)) {
+    uint8_t time_valid;
+    uint16_t minute_of_day; /* local */
+    uint8_t second;
+    uint8_t enabled;
+    uint8_t paused;
+    uint8_t manual_mask;
+    uint8_t auto_mask;
+    uint8_t queue_mask;
+    uint8_t window_count;
+    display_window_t windows[DISPLAY_MAX_WINDOWS];
+} display_program_t;
 
 typedef struct __attribute__((packed)) {
     uint8_t relay_index;

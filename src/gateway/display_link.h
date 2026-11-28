@@ -27,6 +27,8 @@ void displayRxTask(void *arg);
 void displayProcessPendingCommands();
 bool displayHasPendingCommands();
 void displaySendSnapshot();
+void displayRequestRtcTime();
+void displaySetRtcTime(uint32_t utcEpoch);
 void displaySendHeartbeat();
 void displayGetStats(DisplayLinkStats *stats);
 bool displayEchoTest(uint32_t timeoutMs, uint32_t *rttMs);

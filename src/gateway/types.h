@@ -34,16 +34,17 @@ typedef struct {
     unsigned long lastStateChange;
 } AutomationRule;
 
+/* A daily window, in minutes after local midnight. */
 typedef struct {
     uint8_t relayMask;
-    uint32_t duration;
+    uint16_t onMin;
+    uint16_t offMin;
 } QueueStep;
 
 typedef struct {
     QueueStep steps[MAX_QUEUE_STEPS];
     uint8_t stepCount;
-    bool loop;
-    bool autoStart;
+    bool enabled;
 } QueueConfig;
 
 typedef struct {

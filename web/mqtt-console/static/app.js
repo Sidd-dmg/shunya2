@@ -3,11 +3,7 @@ const state = {
   devices: new Map(),
   prefix: "",
   status: null,
-  steps: [
-    { type: "relay", relays: [1], duration: 2 },
-    { type: "delay", duration: 2 },
-    { type: "relay", relays: [2, 3], duration: 2 },
-  ],
+  steps: [{ relays: [1], on: "18:00", off: "22:10" }],
   rules: [{ node: 1, relay: 1, tempMin: 20, tempMax: 30, humMin: "", humMax: "", logic: "OR" }],
 };
 
@@ -94,14 +90,17 @@ function render() {
     return node;
   }));
   const relays = Array.isArray(status.relays) ? status.relays : Array(7).fill(false);
+  const manualRelays = status.mode === 3 ? status.hybrid?.relays?.manual || [] : [];
   const manual = status.mode === 0;
   $("relay-hint").textContent = manual
     ? "Manual commands change all seven relay outputs immediately."
-    : "Relay buttons are locked until Manual mode is active.";
+    : status.mode === 3
+      ? "Hybrid: only the manual relays can be switched here."
+      : "Relay buttons are locked until Manual or Hybrid mode is active.";
   $("relays").replaceChildren(...relays.map((on, index) => {
     const button = document.createElement("button");
     button.className = `relay${on ? " on" : ""}`;
-    button.disabled = !manual || index >= 7;
+    button.disabled = !(manual || manualRelays.includes(index + 1));
     button.innerHTML = `<span>Relay ${index + 1}</span><b>${on ? "ON" : "OFF"}</b>`;
     button.onclick = () => command({ [`relay${index + 1}`]: !on }).catch(showError);
     return button;
@@ -122,9 +121,10 @@ function render() {
   }
   renderNodes(status.nodes || []);
   const queue = status.queue;
+  const clock = status.time_valid ? "" : " · waiting for RTC time, schedule off";
   $("queue-state").textContent = queue
-    ? `Step ${queue.current_step}/${queue.total_steps} · ${queue.running ? "running" : "stopped"}${queue.paused ? " · paused" : ""}`
-    : "Queue status appears in Queue or Hybrid mode.";
+    ? `${queue.total_steps} entries · ${queue.running ? "running" : "stopped"}${queue.paused ? " · paused" : ""}${clock}`
+    : "Schedule status appears in Queue or Hybrid mode.";
   $("log-state").textContent = status.ota_available
     ? "An OTA update is reported available."
     : "No OTA update is currently reported.";
@@ -151,33 +151,25 @@ function renderSteps() {
   $("queue-steps").replaceChildren(...state.steps.map((step, index) => {
     const row = document.createElement("div");
     row.className = "step";
-    const kind = document.createElement("select");
-    ["relay", "delay"].forEach((type) => {
-      const option = document.createElement("option");
-      option.value = type;
-      option.textContent = type;
-      option.selected = step.type === type;
-      kind.append(option);
-    });
-    kind.onchange = () => { step.type = kind.value; renderSteps(); };
-    const detail = document.createElement("input");
-    detail.placeholder = step.type === "delay" ? "seconds" : "relays, e.g. 1,3";
-    detail.value = step.type === "delay" ? step.duration : step.relays.join(",");
-    detail.onchange = () => {
-      if (step.type === "delay") step.duration = Number(detail.value);
-      else step.relays = detail.value.split(",").map(Number).filter((n) => n >= 1 && n <= 7);
+    const relays = document.createElement("input");
+    relays.placeholder = "relays, e.g. 1,3";
+    relays.value = step.relays.join(",");
+    relays.onchange = () => {
+      step.relays = relays.value.split(",").map(Number).filter((n) => n >= 1 && n <= 7);
     };
-    const seconds = document.createElement("input");
-    seconds.type = "number";
-    seconds.min = "1";
-    seconds.value = step.duration;
-    seconds.hidden = step.type === "delay";
-    seconds.onchange = () => { step.duration = Number(seconds.value); };
+    const times = ["on", "off"].map((key) => {
+      const input = document.createElement("input");
+      input.type = "time";
+      input.title = key;
+      input.value = step[key];
+      input.onchange = () => { step[key] = input.value; };
+      return input;
+    });
     const remove = document.createElement("button");
     remove.className = "ghost";
     remove.textContent = "Remove";
     remove.onclick = () => { state.steps.splice(index, 1); renderSteps(); };
-    row.append(kind, detail, seconds, remove);
+    row.append(relays, ...times, remove);
     return row;
   }));
 }
@@ -214,7 +206,6 @@ function renderRules() {
 
 async function applyMode(mode) {
   const payload = { mode };
-  if ($("graceful").checked) payload.transition = "graceful";
   if ($("autosave").checked) payload.auto_save = true;
   await command(payload);
 }
@@ -222,13 +213,17 @@ async function applyMode(mode) {
 function queuePayload() {
   return {
     queue: {
-      loop: $("queue-loop").checked,
-      auto_start: $("queue-auto").checked,
-      steps: state.steps.map((step) => step.type === "delay"
-        ? { delay: Number(step.duration) }
-        : { relays: step.relays, duration: Number(step.duration) }),
+      steps: state.steps.map((step) => ({ relays: step.relays, on: step.on, off: step.off })),
     },
   };
+}
+
+function hybridPayload() {
+  const relays = { manual: [], auto: [], queue: [] };
+  document.querySelectorAll("#hybrid-relays select").forEach((select, index) => {
+    relays[select.value].push(index + 1);
+  });
+  return { hybrid: { relays } };
 }
 
 function showError(error) {
@@ -247,6 +242,8 @@ function onEvent(event) {
     const device = state.devices.get(event.prefix) || { prefix: event.prefix };
     device.status = event.payload;
     state.devices.set(event.prefix, device);
+  } else if (event.type === "command_error") {
+    log(`rejected ${event.payload.command_error}: ${event.payload.detail || ""}`);
   } else if (event.type === "link_test") {
     log(`link ${event.payload.link_test}: ${event.payload.pass ? "PASS" : "FAIL"} ${event.payload.detail || ""}`);
   } else if (event.type === "event_log") {
@@ -268,7 +265,7 @@ $("all-off").onclick = () => command({ all: false }).catch(showError);
 $("pair").onclick = () => command({ pair: !selectedStatus()?.pairing_mode }).catch(showError);
 $("sleep").oninput = () => { $("sleep-out").textContent = `${$("sleep").value} s`; };
 $("sleep-apply").onclick = () => command({ sensor_sleep: Number($("sleep").value) }).catch(showError);
-$("queue-add").onclick = () => { state.steps.push({ type: "relay", relays: [1], duration: 2 }); renderSteps(); };
+$("queue-add").onclick = () => { state.steps.push({ relays: [1], on: "06:00", off: "06:30" }); renderSteps(); };
 $("queue-apply").onclick = async () => {
   try {
     await command({ mode: 2, auto_save: $("autosave").checked });
@@ -306,7 +303,20 @@ $("rules-clear").onclick = async () => {
 $("hybrid-apply").onclick = () => command({
   mode: 3,
   auto_save: $("autosave").checked,
-}).then(() => command({ hybrid: { logic: $("hybrid-logic").value } })).catch(showError);
+}).then(() => command(hybridPayload())).catch(showError);
+for (let relay = 1; relay <= 7; relay += 1) {
+  const label = document.createElement("label");
+  label.textContent = `R${relay} `;
+  const select = document.createElement("select");
+  ["manual", "auto", "queue"].forEach((owner) => {
+    const option = document.createElement("option");
+    option.value = owner;
+    option.textContent = owner;
+    select.append(option);
+  });
+  label.append(select);
+  $("hybrid-relays").append(label);
+}
 ["display", "display-tx", "stats", "hub"].forEach((name) => {
   const button = document.createElement("button");
   button.className = "ghost";

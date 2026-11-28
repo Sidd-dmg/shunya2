@@ -13,6 +13,9 @@
 #include "rtos.h"
 #include "wifi_prov.h"
 #include "diagnostics.h"
+#include "time_service.h"
+#include "schedule_logic.h"
+#include <time.h>
 #include <WiFi.h>
 #include <esp_wifi.h>
 #include <cstdio>
@@ -169,6 +172,14 @@ static void onFrame(const display_frame_t *frame, void *) {
     if (frame->type == DISPLAY_MSG_HEARTBEAT) {
         return;
     }
+    if (frame->type == DISPLAY_MSG_RTC_TIME) {
+        if (frame->length == sizeof(display_rtc_time_t)) {
+            display_rtc_time_t report;
+            memcpy(&report, frame->payload, sizeof(report));
+            timeOnRtcReport(report.valid != 0, report.utc_epoch);
+        }
+        return;
+    }
     DisplayCommandItem item = {};
     item.type = frame->type;
     item.sequence = frame->sequence;
@@ -277,20 +288,26 @@ static void fillSnapshot(display_snapshot_t &out) {
         }
         xSemaphoreGive(nodesMutex);
     }
-    out.queue_running = queueRunning;
+    /* HMI 1.3.0 only knows the duration queue, so these fields describe each
+     * window by its length. Newer screens use DISPLAY_MSG_PROGRAM. */
+    const int minute = timeMinuteOfDay();
+    out.queue_running = queueConfig.enabled && minute >= 0 && queueConfig.stepCount > 0;
     out.queue_paused = queuePaused;
-    out.queue_loop = queueConfig.loop;
-    out.queue_autostart = queueConfig.autoStart;
+    out.queue_loop = 1;
+    out.queue_autostart = queueConfig.enabled;
     out.queue_step_count = queueConfig.stepCount;
-    out.queue_current_step = currentQueueStep;
-    if (queueRunning && !queuePaused && currentQueueStep < queueConfig.stepCount) {
-        uint32_t elapsed = (millis() - queueStepStartTime) / 1000UL;
-        out.queue_remaining_sec = elapsed < queueConfig.steps[currentQueueStep].duration
-            ? queueConfig.steps[currentQueueStep].duration - elapsed : 0;
-    }
-    for (uint8_t i = 0; i < MAX_QUEUE_STEPS; ++i) {
-        out.queue_steps[i].relay_mask = queueConfig.steps[i].relayMask;
-        out.queue_steps[i].duration_sec = queueConfig.steps[i].duration;
+    bool current = false;
+    for (uint8_t i = 0; i < queueConfig.stepCount && i < MAX_QUEUE_STEPS; ++i) {
+        const QueueStep &entry = queueConfig.steps[i];
+        out.queue_steps[i].relay_mask = entry.relayMask;
+        out.queue_steps[i].duration_sec = scheduleWindowLength(entry.onMin, entry.offMin) * 60UL;
+        if (!current && minute >= 0 &&
+            scheduleWindowActive(entry.onMin, entry.offMin, (uint16_t)minute)) {
+            current = true;
+            out.queue_current_step = i;
+            out.queue_remaining_sec =
+                scheduleWindowLength((uint16_t)minute, entry.offMin) * 60UL;
+        }
     }
     for (uint8_t i = 0; i < MAX_AUTO_RULES; ++i) {
         display_rule_t &dst = out.rules[i];
@@ -306,7 +323,6 @@ static void fillSnapshot(display_snapshot_t &out) {
         dst.active = src.lastState;
         if (src.enabled) ++out.rule_count;
     }
-    out.hybrid_logic_or = hybridLogic;
     out.automation_active = automationActive;
     out.queue_active = queueActive;
     HubLinkStats hub;
@@ -323,10 +339,44 @@ static void fillSnapshot(display_snapshot_t &out) {
     out.sensor_sleep_sec = sensorSleepSec;
 }
 
+static void sendProgram() {
+    display_program_t program{};
+    program.time_valid = timeIsValid();
+    if (program.time_valid) {
+        const time_t now = time(nullptr);
+        struct tm info;
+        localtime_r(&now, &info);
+        program.minute_of_day = (uint16_t)(info.tm_hour * 60 + info.tm_min);
+        program.second = (uint8_t)info.tm_sec;
+    }
+    program.enabled = queueConfig.enabled;
+    program.paused = queuePaused;
+    program.manual_mask = hybridManualMask(hybridAutoMask, hybridQueueMask, RELAY_MASK_ALL);
+    program.auto_mask = hybridAutoMask;
+    program.queue_mask = hybridQueueMask;
+    program.window_count = queueConfig.stepCount;
+    for (uint8_t i = 0; i < queueConfig.stepCount && i < DISPLAY_MAX_WINDOWS; ++i) {
+        program.windows[i] = {queueConfig.steps[i].relayMask, queueConfig.steps[i].onMin,
+                              queueConfig.steps[i].offMin};
+    }
+    /* Not remembered: the snapshot stays the frame a retry request repeats. */
+    sendFrame(DISPLAY_MSG_PROGRAM, s_tx_sequence++, &program, sizeof(program), false);
+}
+
 void displaySendSnapshot() {
     display_snapshot_t snapshot;
     fillSnapshot(snapshot);
+    /* First, so the screen already has it when it redraws for the snapshot. */
+    sendProgram();
     sendFrame(DISPLAY_MSG_SNAPSHOT, s_tx_sequence++, &snapshot, sizeof(snapshot));
+}
+
+void displayRequestRtcTime() {
+    sendFrame(DISPLAY_MSG_RTC_REQUEST, s_tx_sequence++, nullptr, 0, false);
+}
+
+void displaySetRtcTime(uint32_t utcEpoch) {
+    sendFrame(DISPLAY_MSG_RTC_SET, s_tx_sequence++, &utcEpoch, sizeof(utcEpoch), false);
 }
 
 void displaySendHeartbeat() {
@@ -348,20 +398,24 @@ static display_ack_status_t processCommand(const DisplayCommandItem &item) {
             if (item.length != sizeof(display_relay_command_t)) return DISPLAY_ACK_BAD_LENGTH;
             const display_relay_command_t *cmd = (const display_relay_command_t *)item.payload;
             if (cmd->relay_index != 0xFF && cmd->relay_index >= RELAY_COUNT) return DISPLAY_ACK_BAD_VALUE;
-            /* All-off is the only relay command accepted outside Manual. */
-            if (operationMode != MODE_MANUAL &&
-                (cmd->relay_index != 0xFF || cmd->state != 0)) return DISPLAY_ACK_WRONG_MODE;
-            if (cmd->relay_index == 0xFF) requestAllRelays(cmd->state != 0, 0);
-            else requestRelay(cmd->relay_index, cmd->state != 0, 0);
-            if (operationMode == MODE_MANUAL) {
-                relayWaitForIdle(200);
-                saveManualModeConfig();
+            if (cmd->relay_index == 0xFF) {
+                /* All-off is accepted in every mode; all-on only in Manual. */
+                if (cmd->state == 0) {
+                    allRelaysOff();
+                    return DISPLAY_ACK_OK;
+                }
+                if (operationMode != MODE_MANUAL) return DISPLAY_ACK_WRONG_MODE;
+                requestAllRelays(true, 0);
+            } else {
+                if (!(userRelayMask() & (1u << cmd->relay_index))) return DISPLAY_ACK_WRONG_MODE;
+                requestRelay(cmd->relay_index, cmd->state != 0, 0);
             }
+            saveUserRelayStates();
             return DISPLAY_ACK_OK;
         }
         case DISPLAY_CMD_MODE:
             if (item.length != 1 || item.payload[0] > MODE_HYBRID) return DISPLAY_ACK_BAD_VALUE;
-            transitionToMode(item.payload[0], false);
+            transitionToMode(item.payload[0]);
             saveModeConfig();
             return DISPLAY_ACK_OK;
         case DISPLAY_CMD_PAIRING:
@@ -400,33 +454,14 @@ static display_ack_status_t processCommand(const DisplayCommandItem &item) {
             delay(100);
             resetPairedNodes();
             return DISPLAY_ACK_OK;
-        case DISPLAY_CMD_QUEUE_CONFIG: {
-            if (item.length < 3) return DISPLAY_ACK_BAD_LENGTH;
-            const display_queue_config_command_t *cmd = (const display_queue_config_command_t *)item.payload;
-            if (cmd->step_count > MAX_QUEUE_STEPS ||
-                item.length != 3 + cmd->step_count * sizeof(display_queue_step_t)) return DISPLAY_ACK_BAD_LENGTH;
-            queueRunning = false;
-            queueConfig.loop = cmd->loop;
-            queueConfig.autoStart = cmd->autostart;
-            queueConfig.stepCount = cmd->step_count;
-            for (uint8_t i = 0; i < cmd->step_count; ++i) {
-                if (cmd->steps[i].duration_sec > 86400UL) return DISPLAY_ACK_BAD_VALUE;
-                queueConfig.steps[i].relayMask = cmd->steps[i].relay_mask & RELAY_MASK_ALL;
-                queueConfig.steps[i].duration = cmd->steps[i].duration_sec;
-            }
-            saveQueueConfig();
-            return DISPLAY_ACK_OK;
-        }
         case DISPLAY_CMD_QUEUE_CONTROL:
             if (item.length != 1 || item.payload[0] > DISPLAY_QUEUE_RESTART) return DISPLAY_ACK_BAD_VALUE;
-            if (item.payload[0] == DISPLAY_QUEUE_PAUSE) pauseQueue();
-            else if (item.payload[0] == DISPLAY_QUEUE_RESUME) resumeQueue();
-            else if (item.payload[0] == DISPLAY_QUEUE_STOP) {
-                queueRunning = false; queuePaused = false; requestAllRelays(false, 2);
-                /* Persist the stop, as MQTT does, so a reboot does not restart it. */
-                queueConfig.autoStart = false; saveQueueConfig();
-            } else if (queueConfig.stepCount) {
-                currentQueueStep = 0; queueStepStartTime = millis(); queueRunning = true; queuePaused = false;
+            if (item.payload[0] == DISPLAY_QUEUE_PAUSE) {
+                pauseQueue();
+            } else {
+                resumeQueue();
+                queueConfig.enabled = item.payload[0] != DISPLAY_QUEUE_STOP;
+                saveQueueConfig();
             }
             return DISPLAY_ACK_OK;
         case DISPLAY_CMD_AUTOMATION_CONFIG: {
@@ -461,11 +496,6 @@ static display_ack_status_t processCommand(const DisplayCommandItem &item) {
             saveAutomationConfig();
             return DISPLAY_ACK_OK;
         }
-        case DISPLAY_CMD_HYBRID_CONFIG:
-            if (item.length != 1) return DISPLAY_ACK_BAD_LENGTH;
-            hybridLogic = item.payload[0] ? 1 : 0;
-            saveHybridConfig();
-            return DISPLAY_ACK_OK;
         case DISPLAY_CMD_OTA:
             if (item.length != 1) return DISPLAY_ACK_BAD_LENGTH;
             if (item.payload[0]) requestOtaUpdate(); else requestOtaCheck();

@@ -2,6 +2,7 @@
 #include "ui_backend.h"
 #include "generated/ui.h"
 #include "shunya_zb.h"
+#include "schedule_logic.h"
 #include <cstdio>
 #include <cstring>
 
@@ -57,6 +58,43 @@ static constexpr uint32_t HOUSEKEEPING_REFRESH_MS = 100;
 static constexpr uint32_t SLOW_REFRESH_MS = 1000;
 
 static void formatX100(char *output, size_t size, int32_t value);
+static void relayMaskText(char *output, size_t size, uint8_t mask);
+
+/* Daily schedule and Hybrid ownership. Absent with a gateway older than 4.4.0. */
+static display_program_t s_program;
+static bool s_has_program;
+static uint32_t s_program_age_ms;
+static uint32_t s_program_read_at;
+
+/* Returns true when something drawn from the program has changed. */
+static bool updateProgram(uint32_t now) {
+    display_program_t next{};
+    uint32_t age = 0;
+    const bool available = uiBackendGetProgram(&next, &age);
+    bool changed = available != s_has_program;
+    if (available) {
+        display_program_t before = s_program;
+        display_program_t after = next;
+        before.second = 0;
+        after.second = 0;
+        changed = changed || memcmp(&before, &after, sizeof(after)) != 0;
+        s_program = next;
+        s_program_age_ms = age;
+        s_program_read_at = now;
+    }
+    s_has_program = available;
+    return changed;
+}
+
+static bool windowRunning(const display_window_t &window) {
+    return s_program.enabled && !s_program.paused && s_program.time_valid &&
+           scheduleWindowActive(window.on_min, window.off_min, s_program.minute_of_day);
+}
+
+static bool relayIsUserControlled(uint8_t mode, uint8_t index) {
+    if (mode == 0) return true;
+    return mode == 3 && s_has_program && (s_program.manual_mask & (1u << index));
+}
 
 static NodeHistory *historyFor(uint8_t node_id, bool create) {
     NodeHistory *empty = nullptr;
@@ -233,7 +271,12 @@ static void refreshHeader(const display_snapshot_t &snapshot) {
 }
 
 static void refreshClock(uint32_t uptime_ms) {
-    const uint32_t second = uptime_ms / 1000UL;
+    uint32_t second = uptime_ms / 1000UL;
+    if (s_has_program && s_program.time_valid) {
+        /* Time of day from the RTC, carried forward from the last message. */
+        const uint32_t since = s_program_age_ms + (uiBackendMillis() - s_program_read_at);
+        second = (s_program.minute_of_day * 60UL + s_program.second + since / 1000UL) % 86400UL;
+    }
     if (second != s_clock_second) {
         lv_label_set_text_fmt(ui_clock, "%02lu:%02lu:%02lu",
                               (unsigned long)(second / 3600UL),
@@ -250,7 +293,25 @@ static void refreshDashboard(const display_snapshot_t &snapshot, bool force) {
         lv_label_set_text_fmt(ui_mode_status, "%s MODE",
                               modes[snapshot.operation_mode < 4 ? snapshot.operation_mode : 0]);
     }
-    if (first || snapshot.queue_running != s_rendered.queue_running ||
+    if (s_has_program) {
+        if (first) {
+            uint8_t on = 0;
+            for (uint8_t i = 0; i < s_program.window_count; ++i) {
+                if (windowRunning(s_program.windows[i])) on |= s_program.windows[i].relay_mask;
+            }
+            if (snapshot.operation_mode == 3) on &= s_program.queue_mask;
+            if (!s_program.time_valid) {
+                lv_label_set_text(ui_queue_status, "No clock - schedule off");
+            } else if (!s_program.enabled || s_program.paused) {
+                lv_label_set_text(ui_queue_status,
+                                  s_program.enabled ? "Schedule paused" : "Schedule stopped");
+            } else {
+                char relays[48];
+                relayMaskText(relays, sizeof(relays), on);
+                lv_label_set_text_fmt(ui_queue_status, "Schedule: %s", relays);
+            }
+        }
+    } else if (first || snapshot.queue_running != s_rendered.queue_running ||
         snapshot.queue_paused != s_rendered.queue_paused ||
         snapshot.queue_current_step != s_rendered.queue_current_step ||
         snapshot.queue_step_count != s_rendered.queue_step_count ||
@@ -332,10 +393,16 @@ static void refreshDashboard(const display_snapshot_t &snapshot, bool force) {
 
 static void refreshRelays(const display_snapshot_t &snapshot, bool force) {
     if (!force && s_has_rendered &&
-        snapshot.relay_mask == s_rendered.relay_mask) return;
+        snapshot.relay_mask == s_rendered.relay_mask &&
+        snapshot.operation_mode == s_rendered.operation_mode) return;
     for (uint8_t i = 0; i < DISPLAY_RELAY_COUNT; ++i) {
         const bool on = (snapshot.relay_mask & (1u << i)) != 0;
-        lv_label_set_text_fmt(ui_relay_labels[i], "RELAY %u\n%s", i + 1, on ? "ON" : "OFF");
+        const char *owner = "";
+        if (snapshot.operation_mode == 3 && s_has_program) {
+            owner = (s_program.auto_mask & (1u << i)) ? "  AUTO"
+                  : (s_program.queue_mask & (1u << i)) ? "  SCHED" : "  MANUAL";
+        }
+        lv_label_set_text_fmt(ui_relay_labels[i], "RELAY %u\n%s%s", i + 1, on ? "ON" : "OFF", owner);
         lv_obj_set_style_bg_color(ui_relay_buttons[i], on ? COLOR_GREEN : COLOR_PANEL_2, 0);
     }
 }
@@ -577,6 +644,32 @@ static void refreshRuleTable(const display_snapshot_t &snapshot, bool rebuild) {
     }
 }
 
+static void refreshScheduleTable(bool rebuild) {
+    if (!rebuild) return;
+    lv_table_set_row_cnt(ui_queue_table, s_program.window_count + 1);
+    setTableCell(ui_queue_table, 0, 0, "#");
+    setTableCell(ui_queue_table, 0, 1, "RELAYS");
+    setTableCell(ui_queue_table, 0, 2, "ON - OFF");
+    setTableCell(ui_queue_table, 0, 3, "STATE");
+    for (uint8_t i = 0; i < s_program.window_count; ++i) {
+        const display_window_t &window = s_program.windows[i];
+        char number[8], relays[48], times[24];
+        snprintf(number, sizeof(number), "%u", i + 1);
+        relayMaskText(relays, sizeof(relays), window.relay_mask);
+        snprintf(times, sizeof(times), "%02u:%02u - %02u:%02u",
+                 window.on_min / 60, window.on_min % 60,
+                 window.off_min / 60, window.off_min % 60);
+        setTableCell(ui_queue_table, i + 1, 0, number);
+        setTableCell(ui_queue_table, i + 1, 1, relays);
+        setTableCell(ui_queue_table, i + 1, 2, times);
+        setTableCell(ui_queue_table, i + 1, 3,
+                     !s_program.time_valid ? "NO CLOCK"
+                     : !s_program.enabled ? "STOPPED"
+                     : s_program.paused ? "PAUSED"
+                     : windowRunning(window) ? "ON NOW" : "WAITING");
+    }
+}
+
 static void refreshPrograms(const display_snapshot_t &snapshot, bool force) {
     const bool first = force || !s_has_rendered;
     if (first || snapshot.operation_mode != s_rendered.operation_mode) {
@@ -590,9 +683,13 @@ static void refreshPrograms(const display_snapshot_t &snapshot, bool force) {
                               modes[snapshot.operation_mode < 4 ? snapshot.operation_mode : 0],
                               snapshot.queue_step_count, snapshot.rule_count);
     }
-    const bool queue_config = first || queueConfigChanged(snapshot, s_rendered);
-    if (queue_config || queueRuntimeChanged(snapshot, s_rendered))
-        refreshQueueTable(snapshot, queue_config);
+    if (s_has_program) {
+        refreshScheduleTable(first);
+    } else {
+        const bool queue_config = first || queueConfigChanged(snapshot, s_rendered);
+        if (queue_config || queueRuntimeChanged(snapshot, s_rendered))
+            refreshQueueTable(snapshot, queue_config);
+    }
     const bool rules_config = first || rulesConfigChanged(snapshot, s_rendered);
     if (rules_config || rulesRuntimeChanged(snapshot, s_rendered))
         refreshRuleTable(snapshot, rules_config);
@@ -630,10 +727,10 @@ static void refreshSystem(const display_snapshot_t &snapshot, bool force) {
 }
 
 static void refreshSnapshot(const display_snapshot_t &snapshot,
-                            bool active_tab_changed) {
+                            bool active_tab_changed, bool program_changed) {
     refreshHeader(snapshot);
     const uint8_t active = (uint8_t)lv_tabview_get_tab_act(ui_main_tabs);
-    const bool force = active_tab_changed || !s_has_rendered;
+    const bool force = active_tab_changed || program_changed || !s_has_rendered;
     switch (active) {
     case 0: refreshDashboard(snapshot, force); break;
     case 1: refreshRelays(snapshot, force); break;
@@ -743,8 +840,9 @@ static void refreshController(bool force) {
         }
         const uint8_t active = (uint8_t)lv_tabview_get_tab_act(ui_main_tabs);
         const bool tab_changed = active != s_active_tab;
-        if (s_has_snapshot && (force || received || tab_changed)) {
-            refreshSnapshot(s_current, tab_changed);
+        const bool program_changed = updateProgram(now);
+        if (s_has_snapshot && (force || received || tab_changed || program_changed)) {
+            refreshSnapshot(s_current, tab_changed, program_changed);
         }
     }
 
@@ -836,8 +934,8 @@ extern "C" void action_close_history(lv_event_t *) {
 
 extern "C" void action_relay_toggle(lv_event_t *event) {
     const uint8_t index = (uint8_t)(uintptr_t)lv_event_get_user_data(event);
-    if (!s_has_snapshot || s_current.operation_mode != 0) {
-        toast("Relay control requires Manual mode", COLOR_ORANGE);
+    if (!s_has_snapshot || !relayIsUserControlled(s_current.operation_mode, index)) {
+        toast("This relay is not in manual control", COLOR_ORANGE);
         return;
     }
     const display_relay_command_t command = {

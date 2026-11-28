@@ -8,14 +8,14 @@
 #include "display_link.h"
 #include "diagnostics.h"
 #include "button.h"
+#include "time_service.h"
+#include "schedule_logic.h"
 #include <cstdlib>
 #include <Arduino.h>
 #include <cstring>
 
 namespace {
-int8_t s_pendingMode = -1;
 unsigned long s_nodeReadingSaveMs = 0;
-unsigned long s_queuePauseStartedMs = 0;
 
 void saveNodeReadings(void) {
     const unsigned long now = millis();
@@ -74,12 +74,23 @@ void rearmAutomationRules(void) {
         autoRules[i].lastState = false;
         autoRules[i].lastStateChange = 0;
     }
-    for (int i = 0; i < RELAY_COUNT; ++i) {
-        automationOwns[i] = false;
-        hybridRelayStates[i] = false;
-    }
     automationActive = false;
     queueActive = false;
+}
+
+/* Brings the relays in `owned` to `wanted`. Returns true if any had to move. */
+bool driveRelays(uint8_t owned, uint8_t wanted, uint8_t source) {
+    bool moved = false;
+    for (int i = 0; i < RELAY_COUNT; ++i) {
+        const uint8_t bit = (uint8_t)(1u << i);
+        if (!(owned & bit)) continue;
+        const bool on = (wanted & bit) != 0;
+        if (relayStates[i] != on) {
+            requestRelay(i, on, source);
+            moved = true;
+        }
+    }
+    return moved;
 }
 }
 
@@ -97,55 +108,33 @@ void runAutomationMode(void) {
     }
 }
 
-void runQueueMode(void) {
-    if (!queueRunning || queueConfig.stepCount == 0 || queuePaused) {
-        return;
-    }
-    unsigned long currentMillis = millis();
-    unsigned long elapsed = (currentMillis - queueStepStartTime) / 1000;
-    QueueStep &currentStep = queueConfig.steps[currentQueueStep];
-    if (elapsed < currentStep.duration) {
-        return;
-    }
-    for (int i = 0; i < RELAY_COUNT; i++) {
-        if (currentStep.relayMask & (1 << i)) {
-            requestRelay(i, false, 2);
+/* The schedule is a function of the time of day, so it needs no progress state:
+ * a reboot, a clock correction or a new schedule all just re-evaluate it. */
+uint8_t scheduleRelayMask(void) {
+    const int minute = timeMinuteOfDay();
+    if (!queueConfig.enabled || queuePaused || minute < 0) return 0;
+    uint8_t mask = 0;
+    for (uint8_t i = 0; i < queueConfig.stepCount; ++i) {
+        const QueueStep &step = queueConfig.steps[i];
+        if (scheduleWindowActive(step.onMin, step.offMin, (uint16_t)minute)) {
+            mask |= step.relayMask;
         }
     }
-    currentQueueStep++;
-    if (currentQueueStep >= queueConfig.stepCount) {
-        if (queueConfig.loop) {
-            currentQueueStep = 0;
-        } else {
-            queueRunning = false;
-            requestAllRelays(false, 2);
-            if (s_pendingMode >= 0) {
-                const uint8_t targetMode = (uint8_t)s_pendingMode;
-                s_pendingMode = -1;
-                transitionToMode(targetMode, false);
-            }
-            publishStatus();
-            return;
-        }
-    }
-    queueStepStartTime = currentMillis;
-    QueueStep &newStep = queueConfig.steps[currentQueueStep];
-    if (newStep.relayMask != 0) {
-        for (int i = 0; i < RELAY_COUNT; i++) {
-            if (newStep.relayMask & (1 << i)) {
-                requestRelay(i, true, 2);
-            }
-        }
-    }
-    publishStatus();
+    return mask;
 }
 
-void runHybridMode(void) {
-    for (int i = 0; i < RELAY_COUNT; i++) {
-        automationOwns[i] = false;
+void runQueueMode(void) {
+    const uint8_t wanted = scheduleRelayMask();
+    queueActive = wanted != 0;
+    if (driveRelays(RELAY_MASK_ALL, wanted, 2)) {
+        publishStatus();
     }
-    automationActive = false;
+}
+
+/* Each relay has one controller: the user, the rules or the schedule. */
+void runHybridMode(void) {
     const uint32_t window = staleWindowMs(HYBRID_STALE_MS);
+    uint8_t byRules = 0;
     for (int i = 0; i < MAX_AUTO_RULES; i++) {
         AutomationRule &rule = autoRules[i];
         if (!rule.enabled || rule.relayId < 1 || rule.relayId > RELAY_COUNT) {
@@ -153,94 +142,84 @@ void runHybridMode(void) {
         }
         const NodeInfo *node = freshNode(rule.nodeId, window);
         if (!node) {
-            continue;
+            continue; /* a stale sensor no longer asks for its relay */
         }
         updateRuleState(rule, ruleWantsOn(rule, *node));
         if (rule.lastState) {
-            automationOwns[rule.relayId - 1] = true;
-            automationActive = true;
+            byRules |= (uint8_t)(1u << (rule.relayId - 1));
         }
     }
-    for (int i = 0; i < MAX_AUTO_RULES; i++) {
-        if (!autoRules[i].enabled) {
-            continue;
-        }
-        uint8_t relayIdx = autoRules[i].relayId - 1;
-        if (relayIdx >= RELAY_COUNT) {
-            continue;
-        }
-        if (automationOwns[relayIdx]) {
-            hybridRelayStates[relayIdx] = true;
-            if (!relayStates[relayIdx]) {
-                requestRelay(relayIdx, true, 3);
-            }
-        }
+    const uint8_t bySchedule = scheduleRelayMask() & hybridQueueMask;
+    automationActive = (byRules & hybridAutoMask) != 0;
+    queueActive = bySchedule != 0;
+    bool moved = driveRelays(hybridAutoMask, byRules, 3);
+    moved = driveRelays(hybridQueueMask, bySchedule, 3) || moved;
+    if (moved) {
+        publishStatus();
     }
-    queueActive = false;
-    if (queueRunning && queueConfig.stepCount > 0 && !queuePaused) {
-        unsigned long elapsed = (millis() - queueStepStartTime) / 1000;
-        QueueStep &currentStep = queueConfig.steps[currentQueueStep];
-        if (elapsed >= currentStep.duration) {
-            for (int i = 0; i < RELAY_COUNT; i++) {
-                if ((currentStep.relayMask & (1 << i)) && !automationOwns[i]) {
-                    requestRelay(i, false, 3);
-                    hybridRelayStates[i] = false;
-                }
-            }
-            currentQueueStep++;
-            if (currentQueueStep >= queueConfig.stepCount) {
-                if (queueConfig.loop) {
-                    currentQueueStep = 0;
-                } else {
-                    queueRunning = false;
-                    publishStatus();
-                    return;
-                }
-            }
-            queueStepStartTime = millis();
-            QueueStep &newStep = queueConfig.steps[currentQueueStep];
-            if (newStep.relayMask != 0) {
-                for (int i = 0; i < RELAY_COUNT; i++) {
-                    if ((newStep.relayMask & (1 << i)) && !automationOwns[i]) {
-                        requestRelay(i, true, 3);
-                        hybridRelayStates[i] = true;
-                        queueActive = true;
-                    }
-                }
-            }
-            publishStatus();
-        } else if (currentStep.relayMask != 0) {
-            for (int i = 0; i < RELAY_COUNT; i++) {
-                if ((currentStep.relayMask & (1 << i)) && !automationOwns[i]) {
-                    if (!relayStates[i]) {
-                        requestRelay(i, true, 3);
-                        hybridRelayStates[i] = true;
-                    }
-                    queueActive = true;
-                }
-            }
-        }
+}
+
+bool applyHybridOwnership(uint8_t autoMask, uint8_t queueMask) {
+    if (!hybridOwnershipValid(autoMask, queueMask, RELAY_MASK_ALL)) return false;
+    const uint8_t changed = (uint8_t)((hybridAutoMask ^ autoMask) | (hybridQueueMask ^ queueMask));
+    hybridAutoMask = autoMask;
+    hybridQueueMask = queueMask;
+    hybridManualStates &= (uint8_t)~changed;
+    if (operationMode == MODE_HYBRID) {
+        /* A relay that changes hands starts off. */
+        driveRelays(changed, 0, 3);
     }
-    for (int i = 0; i < RELAY_COUNT; i++) {
-        if (!automationOwns[i] && relayStates[i]) {
-            bool queueWantsIt = false;
-            if (queueRunning && !queuePaused && queueConfig.stepCount > 0) {
-                QueueStep &currentStep = queueConfig.steps[currentQueueStep];
-                if (currentStep.relayMask & (1 << i)) {
-                    queueWantsIt = true;
-                }
-            }
-            if (!queueWantsIt && hybridRelayStates[i]) {
-                requestRelay(i, false, 3);
-                hybridRelayStates[i] = false;
-            }
+    saveHybridConfig();
+    return true;
+}
+
+uint8_t userRelayMask(void) {
+    if (operationMode == MODE_MANUAL) return RELAY_MASK_ALL;
+    if (operationMode == MODE_HYBRID) {
+        return hybridManualMask(hybridAutoMask, hybridQueueMask, RELAY_MASK_ALL);
+    }
+    return 0;
+}
+
+void saveUserRelayStates(void) {
+    if (!relayWaitForIdle(200)) return;
+    if (operationMode == MODE_MANUAL) {
+        saveManualModeConfig();
+    } else if (operationMode == MODE_HYBRID) {
+        uint8_t states = 0;
+        for (int i = 0; i < RELAY_COUNT; ++i) {
+            if (relayStates[i]) states |= (uint8_t)(1u << i);
         }
+        hybridManualStates = states & userRelayMask();
+        saveHybridConfig();
+    }
+}
+
+void allRelaysOff(void) {
+    switch (operationMode) {
+        case MODE_QUEUE:
+            /* Otherwise the schedule would switch them straight back on. */
+            queuePaused = true;
+            requestAllRelays(false, 2);
+            break;
+        case MODE_HYBRID:
+            queuePaused = true;
+            driveRelays((uint8_t)(userRelayMask() | hybridQueueMask), 0, 0);
+            saveUserRelayStates();
+            break;
+        case MODE_MANUAL:
+            requestAllRelays(false, 0);
+            saveUserRelayStates();
+            break;
+        default:
+            requestAllRelays(false, 0);
+            break;
     }
 }
 
 uint8_t automationReleaseMask(void) {
     uint8_t mask = 0;
-    if (operationMode != MODE_AUTOMATION && operationMode != MODE_HYBRID) return 0;
+    if (operationMode != MODE_AUTOMATION) return 0; /* Hybrid re-evaluates by level */
     for (int i = 0; i < MAX_AUTO_RULES; ++i) {
         if (!autoRules[i].enabled || !autoRules[i].lastState) continue;
         if (autoRules[i].relayId < 1 || autoRules[i].relayId > RELAY_COUNT) continue;
@@ -252,68 +231,42 @@ uint8_t automationReleaseMask(void) {
 void applyAutomationRelease(uint8_t mask) {
     for (uint8_t i = 0; i < RELAY_COUNT; ++i) {
         if ((mask & (uint8_t)(1u << i)) == 0) continue;
-        hybridRelayStates[i] = false;
         requestRelay(i, false, operationMode);
     }
 }
 
 void pauseQueue(void) {
-    if (!queueRunning || queuePaused) return;
-    s_queuePauseStartedMs = millis();
     queuePaused = true;
 }
 
 void resumeQueue(void) {
-    if (!queueRunning || !queuePaused) return;
-    queueStepStartTime += millis() - s_queuePauseStartedMs;
     queuePaused = false;
 }
 
-void transitionToMode(uint8_t newMode, bool graceful) {
+void transitionToMode(uint8_t newMode) {
+    const bool scheduled = newMode == MODE_QUEUE || newMode == MODE_HYBRID;
+    /* Selecting a scheduled mode, even the current one, runs the schedule. */
+    if (scheduled && (!queueConfig.enabled || queuePaused)) {
+        queuePaused = false;
+        if (!queueConfig.enabled) {
+            queueConfig.enabled = true;
+            saveQueueConfig();
+        }
+    }
     if (newMode == operationMode) {
         return;
     }
-    if (graceful && operationMode == MODE_QUEUE && queueRunning) {
-        queueConfig.loop = false;
-        s_pendingMode = (int8_t)newMode;
-        return;
-    }
-    s_pendingMode = -1;
-    const uint8_t oldMode = operationMode;
-    if (operationMode == MODE_QUEUE || operationMode == MODE_HYBRID) {
-        queueRunning = false;
-        queuePaused = false;
-    }
     operationMode = newMode;
-    if (oldMode != MODE_MANUAL || operationMode != MODE_MANUAL) {
-        requestAllRelays(false, operationMode);
-    }
+    queuePaused = false;
+    requestAllRelays(false, operationMode);
     rearmAutomationRules();
+    relayWaitForIdle(200);
     if (operationMode == MODE_MANUAL) {
         /* Otherwise a reboot restores the states from the last Manual session. */
-        relayWaitForIdle(200);
         saveManualModeConfig();
-    }
-    if ((operationMode == MODE_QUEUE || operationMode == MODE_HYBRID) && queueConfig.stepCount > 0) {
-        queueRunning = true;
-        queuePaused = false;
-        queueConfig.autoStart = true;
-        currentQueueStep = 0;
-        queueStepStartTime = millis();
-        QueueStep &firstStep = queueConfig.steps[0];
-        if (firstStep.relayMask != 0) {
-            for (int i = 0; i < RELAY_COUNT; i++) {
-                if (firstStep.relayMask & (1 << i)) {
-                    if (operationMode == MODE_QUEUE) {
-                        requestRelay(i, true, 2);
-                    } else {
-                        queueActive = true;
-                        hybridRelayStates[i] = true;
-                    }
-                }
-            }
-        }
-        saveQueueConfig();
+    } else if (operationMode == MODE_HYBRID) {
+        hybridManualStates = 0;
+        saveHybridConfig();
     }
 }
 
@@ -467,7 +420,15 @@ void modeTask(void *pvParameters) {
             free(cmd);
         }
         displayProcessPendingCommands();
-        switch (operationMode) {
+        timeServiceTick();
+        /* Relays stay off while an update downloads. If it fails, the rules
+         * must decide again because their relays were switched off. */
+        static bool updating = false;
+        if (updating && !otaInProgress) {
+            rearmAutomationRules();
+        }
+        updating = otaInProgress;
+        switch (otaInProgress ? MODE_MANUAL : operationMode) {
             case MODE_AUTOMATION:
                 runAutomationMode();
                 break;

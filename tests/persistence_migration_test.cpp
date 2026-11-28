@@ -16,7 +16,9 @@ uint8_t relayPins[RELAY_COUNT];
 uint8_t operationMode;
 AutomationRule autoRules[MAX_AUTO_RULES];
 QueueConfig queueConfig;
-uint8_t hybridLogic;
+uint8_t hybridAutoMask;
+uint8_t hybridQueueMask;
+uint8_t hybridManualStates;
 uint16_t sensorSleepSec;
 SemaphoreHandle_t eepromMutex;
 

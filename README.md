@@ -1,6 +1,6 @@
 # Shunya ESP-B Gateway
 
-Firmware **4.3.0** for a dual-MCU climate / irrigation controller. The HMI firmware is **1.3.0**.
+Firmware **4.4.0** for a dual-MCU climate / irrigation controller. The HMI firmware is **1.4.0**.
 
 The **gateway ESP32-S3** (4D Systems gen4, 16 MB flash) is the product brain: seven relays, MQTT, Wi-Fi provisioning, OTA, and four operating modes. An on-device **ESP32-C6** is the Zigbee coordinator. A separate **Waveshare ESP32-S3-Touch-LCD-7** is the 800×480 local HMI and communicates with the gateway over a reliable versioned UART protocol.
 
@@ -659,7 +659,7 @@ python3 factory/flash.py --gateway COM20 --display COM12 --hub COM15 --sensor CO
 ## First boot
 
 1. Power S3 and C6 hub together (shared 3.3 V / 5 V as per PCB).
-2. Open the S3 serial monitor at 115200. You should see firmware `4.3.0` and the MQTT command topic.
+2. Open the S3 serial monitor at 115200. You should see firmware `4.4.0` and the MQTT command topic.
 3. If no Wi-Fi is stored, BLE provisioning starts. Provision SSID/password with PoP `abcd1234`.
 4. After STA gets an IP, MQTT connects using the MAC-based client id.
 5. C6 hub should form a Zigbee PAN. Sensors join only while pairing is open.
@@ -769,17 +769,33 @@ Command JSON is routed by key. Mode-specific payloads (manual relays vs automati
 ```json
 {"mode": 0}
 {"mode": 1, "auto_save": true}
-{"mode": 2, "transition": "graceful"}
+{"mode": 2}
 ```
 
 | `mode` | Name |
 |---|---|
 | 0 | Manual |
 | 1 | Automation |
-| 2 | Queue |
+| 2 | Queue (daily schedule) |
 | 3 | Hybrid |
 
-`auto_save` writes the mode byte to EEPROM. `transition: "graceful"` only special-cases leaving a running looping queue (disables loop and waits); other switches are immediate and turn relays off unless entering manual.
+`auto_save` writes the mode byte to EEPROM. Changing mode switches all relays
+off first. Selecting Queue or Hybrid runs the schedule.
+
+### Time
+
+The gateway schedules from the real-time clock on the HMI board. It reads the
+RTC over the display UART every minute and keeps running on its own clock if the
+screen disconnects. After a gateway reboot the schedule stays off until the RTC
+has been read; status reports `time_valid`.
+
+```json
+{"set_time": "2026-11-28 21:30:00"}
+```
+
+The value is local time (IST). A Unix time in seconds is also accepted. While
+the gateway has internet it also corrects the RTC from NTP every hour. The HMI
+supports a PCF85063A (address 0x51) or a DS3231 / DS1307 (0x68).
 
 ### Pairing
 
@@ -851,19 +867,19 @@ at address 290, so keep the saved rule count at seven or fewer. Eight or more
 enabled rules overwrite the queue, and sixteen also overlap hybrid, sleep, and
 node storage.
 
-### Queue (mode 2)
+### Queue (mode 2): daily schedule
 
-Steps are a **relay bitmask** plus duration in **seconds**. `delay` is a wait with no relays. Max 20 steps.
+Up to 20 entries. Each switches its relays on at `on` and off at `off` every
+day, local 24-hour time. An `off` earlier than `on` runs past midnight. A relay
+is on while any of its entries is current. The whole message is rejected if one
+entry is invalid; the reason is published to `{MAC}/status` as `command_error`.
 
 ```json
 {
   "queue": {
-    "loop": true,
-    "auto_start": true,
     "steps": [
-      {"relays": [1, 2], "duration": 30},
-      {"delay": 10},
-      {"relay": 3, "duration": 15}
+      {"relays": [1, 2], "on": "18:00", "off": "22:10"},
+      {"relay": 3, "on": "23:00", "off": "01:00"}
     ]
   }
 }
@@ -873,26 +889,26 @@ Steps are a **relay bitmask** plus duration in **seconds**. `delay` is a wait wi
 {"queue_control": "pause"}
 {"queue_control": "resume"}
 {"queue_control": "stop"}
-{"queue_control": "restart"}
-{"queue_control": "enable_autostart"}
-{"queue_control": "disable_autostart"}
 ```
+
+`pause` lasts until `resume` or a reboot. `stop` is saved and lasts until
+`resume`, `restart` or Queue/Hybrid is selected again. Duration steps from
+firmware before 4.4.0 are not accepted and stored duration queues do not run.
 
 ### Hybrid (mode 3)
 
-Automation can lock a relay ON. The queue drives relays it does not own. Hybrid `logic` is stored (AND/OR) for status; ownership is per-relay.
+Each relay has one controller. Unlisted relays are manual.
 
 ```json
-{
-  "hybrid": {
-    "logic": "AND",
-    "automation": { "rules": [ { "node": 1, "relay": 1, "temp": {"min": 18, "max": 26} } ] },
-    "queue": { "loop": true, "steps": [ { "relay": 2, "duration": 20 } ] }
-  }
-}
+{"hybrid": {"relays": {"manual": [1, 2], "auto": [3, 4], "queue": [5, 6, 7]}}}
 ```
 
-Hybrid stale window for sensors is **60 s** (automation-only is 5 minutes), each stretched to three report intervals when that is longer. In Manual and Automation a `hybrid` or `queue_control` message stores settings but does not switch relays.
+Manual relays take `relay1`..`relay7` commands and the HMI buttons. Automatic
+relays follow the automation rules, and switch off when their sensor is stale
+(60 s, or three report intervals if longer). Queue relays follow the schedule.
+Rules and schedule entries for relays owned by another controller are ignored.
+`automation` and `queue` blocks may be sent inside `hybrid`. All-off switches
+the manual relays off and pauses the schedule.
 
 ### OTA and logs
 
@@ -917,9 +933,9 @@ Hybrid stale window for sensors is **60 s** (automation-only is 5 minutes), each
 
 **Automation** — Rules from last MQTT config / EEPROM. Relays start OFF when entering this mode.
 
-**Queue** — Timed steps. Entering the mode with a loaded queue starts it. `auto_start` also starts the queue after reboot.
+**Queue** — Daily on/off times from the HMI clock.
 
-**Hybrid** — Automation lock + queue for the rest.
+**Hybrid** — Each relay is manual, automatic or scheduled.
 
 ---
 
@@ -1296,6 +1312,10 @@ Longer holds win over shorter ones. Do not use 20 s unless you intend a full wip
 
 ## OTA updates
 
+**Order for 4.4.0 / 1.4.0: update the HMI first, then the gateway.** A 4.4.0
+gateway with an older screen has no clock, so its schedule does not run. A 1.4.0
+screen works unchanged with an older gateway.
+
 Both S3 devices update their application partition independently. OTA requires
 an initial full flash so the bootloader, partition table and dual OTA slots
 already exist. Never use a factory/merged binary as an OTA payload.
@@ -1451,4 +1471,4 @@ Do not expose the MQTT port to the public internet. Rotate credentials in `confi
 
 This tree contains the Shunya gateway, Waveshare 7-inch HMI, ESP32-C6 Zigbee
 coordinator, ESP32-C6-MINI-1 SHT40 end device, and ESP32-H2 serial-input demo.
-Gateway version **4.3.0**; HMI version **1.3.0**.
+Gateway version **4.4.0**; HMI version **1.4.0**.

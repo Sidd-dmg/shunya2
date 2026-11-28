@@ -16,5 +16,8 @@ void displayStateSetOtaStatus(const display_hmi_ota_status_t &status);
 bool displayStateTakeOtaStatus(display_hmi_ota_status_t &status);
 void displayStateSetWifiProv(const display_wifi_prov_t &info);
 bool displayStateTakeWifiProv(display_wifi_prov_t &info);
+void displayStateSetProgram(const display_program_t &program);
+/* False unless the gateway sent one recently; older gateways never do. */
+bool displayStateGetProgram(display_program_t &program, uint32_t &ageMs);
 
 #endif

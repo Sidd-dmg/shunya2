@@ -17,23 +17,20 @@ uint8_t relayPins[RELAY_COUNT] = {
 uint8_t operationMode = MODE_MANUAL;
 AutomationRule autoRules[MAX_AUTO_RULES];
 QueueConfig queueConfig;
-uint8_t currentQueueStep = 0;
-unsigned long queueStepStartTime = 0;
-bool queueRunning = false;
 bool queuePaused = false;
 
 uint8_t wifi_flag = 0;
 uint8_t ota_available = 0;
 uint16_t sensorSleepSec = SENSOR_SLEEP_DEFAULT_S;
 
-uint8_t hybridLogic = 0;
+uint8_t hybridAutoMask = 0;
+uint8_t hybridQueueMask = 0;
+uint8_t hybridManualStates = 0;
 bool automationActive = false;
 bool queueActive = false;
-bool hybridRelayStates[RELAY_COUNT] = {};
-bool automationOwns[RELAY_COUNT] = {};
 
 bool timeSync = false;
-unsigned long lastNTPSync = 0;
+bool otaInProgress = false;
 
 String deviceMAC = "";
 String mqtt_client_id = "";

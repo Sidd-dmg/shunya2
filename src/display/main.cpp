@@ -6,6 +6,7 @@
 #include "display_protocol.h"
 #include "display_config.h"
 #include "hmi_ota.h"
+#include "rtc_clock.h"
 
 void setup() {
     Serial.begin(115200);
@@ -28,6 +29,7 @@ void setup() {
         uiBegin();
         waveshareLvglUnlock();
     }
+    rtcClockBegin(); /* after the panel, which owns the I2C bus */
     displayLinkBegin();
     hmiOtaBegin();
     xTaskCreatePinnedToCore(displayLinkTask, "displayLink", 6144, nullptr, 4, nullptr, 0);
@@ -36,5 +38,6 @@ void setup() {
 }
 
 void loop() {
+    hmiOtaVerifyRunningImage();
     delay(1000);
 }

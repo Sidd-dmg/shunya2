@@ -5,7 +5,7 @@
 
 #include "shunya_zb.h"
 
-#define CURRENT_VERSION "4.3.0"
+#define CURRENT_VERSION "4.4.0"
 
 #define MQTT_SERVER   "82.112.230.108"
 #define MQTT_PORT     1883
@@ -15,7 +15,7 @@
 #define NTP_SERVER            "pool.ntp.org"
 #define GMT_OFFSET_SEC        19800
 #define DAYLIGHT_OFFSET_SEC   0
-#define NTP_SYNC_INTERVAL_MS  3600000UL
+#define NTP_SYNC_INTERVAL_MS  3600000UL /* how often NTP corrects the RTC */
 
 #define OTA_URL         "https://raw.githubusercontent.com/Sidd-dmg/yoobee-shunya/refs/heads/main/ota/32e/firmware.bin"
 #define VERSION_URL     "https://raw.githubusercontent.com/Sidd-dmg/yoobee-shunya/refs/heads/main/ota/32e/version.txt"
@@ -67,6 +67,13 @@
 #define EEPROM_NODES_SCHEMA_VERSION   3
 /* v3 adds temperature, humidity, and battery after the 11-byte identity. */
 #define EEPROM_NODE_RECORD_V3_SIZE    20
+
+/* Added in 4.4.0, in space no earlier firmware used. The older queue (300) and
+ * hybrid (450) areas are left untouched so a rollback still finds them. */
+#define EEPROM_SCHEDULE_ADDR      832 /* magic, count, enabled, 20 x 5, sum */
+#define EEPROM_SCHEDULE_MAGIC     0x51
+#define EEPROM_HYBRID_MAP_ADDR    940 /* magic, auto, queue, manual states, sum */
+#define EEPROM_HYBRID_MAP_MAGIC   0x48
 
 #define PAIRING_MODE_DURATION_MS 120000UL
 #define BUTTON_HOLD_TIME_MS      1000UL

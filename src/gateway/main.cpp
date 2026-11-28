@@ -12,6 +12,7 @@
 #include "mode_engine.h"
 #include "link_test.h"
 #include "diagnostics.h"
+#include "time_service.h"
 #include "display_protocol.h"
 #include <WiFi.h>
 #include <Arduino.h>
@@ -27,6 +28,7 @@ void setup() {
         ESP.restart();
     }
 
+    timeServiceBegin();
     pinMode(BOOT_BUTTON_PIN, INPUT_PULLUP);
     relayInitPins();
     displayBegin();
@@ -61,12 +63,6 @@ void setup() {
             digitalWrite(relayPins[i], LOW);
             relayStates[i] = false;
         }
-    } else if ((operationMode == MODE_QUEUE || operationMode == MODE_HYBRID) &&
-               queueConfig.stepCount > 0 && queueConfig.autoStart) {
-        queueRunning = true;
-        queuePaused = false;
-        currentQueueStep = 0;
-        queueStepStartTime = millis();
     }
 
     if (!rtosCreatePrimitives()) {
@@ -88,17 +84,6 @@ void setup() {
     xTaskCreatePinnedToCore(linkTestTask, "linkTest", 6144, NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(diagnosticsTask, "diagnostics", 4096, NULL, 1, NULL, 0);
     hubRequestSetSleep(sensorSleepSec);
-
-    if (operationMode == MODE_QUEUE && queueRunning && queueConfig.stepCount > 0) {
-        QueueStep &firstStep = queueConfig.steps[0];
-        if (firstStep.relayMask != 0) {
-            for (int i = 0; i < RELAY_COUNT; i++) {
-                if (firstStep.relayMask & (1 << i)) {
-                    requestRelay(i, true, 2);
-                }
-            }
-        }
-    }
 
     Serial.println("Tasks started. Command topic: " + mqtt_command_topic);
 }

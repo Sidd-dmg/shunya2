@@ -5,6 +5,7 @@
 #include <EEPROM.h>
 #include <Arduino.h>
 #include <cstring>
+#include "schedule_logic.h"
 
 #if !defined(TEST_EEPROM_H)
 #include <nvs.h>
@@ -114,8 +115,7 @@ void initializeAutomationRules(void) {
 
 void initializeQueueConfig(void) {
     queueConfig.stepCount = 0;
-    queueConfig.loop = false;
-    queueConfig.autoStart = false;
+    queueConfig.enabled = false;
     memset(queueConfig.steps, 0, sizeof(queueConfig.steps));
 }
 
@@ -296,52 +296,81 @@ void loadAutomationConfig(void) {
     }
 }
 
-void saveQueueConfig(void) {
-    int addr = EEPROM_QUEUE_CONFIG_ADDR;
-    EEPROM.write(addr++, queueConfig.stepCount);
-    EEPROM.write(addr++, queueConfig.loop ? 1 : 0);
-    EEPROM.write(addr++, queueConfig.autoStart ? 1 : 0);
-    for (int i = 0; i < MAX_QUEUE_STEPS; i++) {
-        if (i < queueConfig.stepCount) {
-            EEPROM.write(addr++, queueConfig.steps[i].relayMask);
-            EEPROM.put(addr, queueConfig.steps[i].duration);
-            addr += sizeof(uint32_t);
-        } else {
-            EEPROM.write(addr++, 0);
-            uint32_t zero = 0;
-            EEPROM.put(addr, zero);
-            addr += sizeof(uint32_t);
-        }
+static uint8_t eepromSum(int address, int length) {
+    uint8_t sum = 0xA7;
+    for (int i = 0; i < length; ++i) {
+        sum = (uint8_t)((sum << 1 | sum >> 7) ^ EEPROM.read(address + i));
     }
+    return sum;
+}
+
+static constexpr int SCHEDULE_BYTES = 3 + MAX_QUEUE_STEPS * 5;
+
+void saveQueueConfig(void) {
+    int addr = EEPROM_SCHEDULE_ADDR;
+    EEPROM.write(addr++, EEPROM_SCHEDULE_MAGIC);
+    EEPROM.write(addr++, queueConfig.stepCount);
+    EEPROM.write(addr++, queueConfig.enabled ? 1 : 0);
+    for (int i = 0; i < MAX_QUEUE_STEPS; i++) {
+        const bool used = i < queueConfig.stepCount;
+        const QueueStep step = used ? queueConfig.steps[i] : QueueStep{0, 0, 0};
+        EEPROM.write(addr++, step.relayMask);
+        EEPROM.write(addr++, (uint8_t)(step.onMin & 0xFF));
+        EEPROM.write(addr++, (uint8_t)(step.onMin >> 8));
+        EEPROM.write(addr++, (uint8_t)(step.offMin & 0xFF));
+        EEPROM.write(addr++, (uint8_t)(step.offMin >> 8));
+    }
+    EEPROM.write(addr, eepromSum(EEPROM_SCHEDULE_ADDR, SCHEDULE_BYTES));
     commitEeprom();
 }
 
 void loadQueueConfig(void) {
-    int addr = EEPROM_QUEUE_CONFIG_ADDR;
-    queueConfig.stepCount = EEPROM.read(addr++);
-    queueConfig.loop = EEPROM.read(addr++) == 1;
-    queueConfig.autoStart = EEPROM.read(addr++) == 1;
-    if (queueConfig.stepCount > MAX_QUEUE_STEPS) {
-        initializeQueueConfig();
+    initializeQueueConfig();
+    const uint8_t count = EEPROM.read(EEPROM_SCHEDULE_ADDR + 1);
+    if (EEPROM.read(EEPROM_SCHEDULE_ADDR) != EEPROM_SCHEDULE_MAGIC || count > MAX_QUEUE_STEPS ||
+        EEPROM.read(EEPROM_SCHEDULE_ADDR + SCHEDULE_BYTES) !=
+            eepromSum(EEPROM_SCHEDULE_ADDR, SCHEDULE_BYTES)) {
         return;
     }
-    for (int i = 0; i < MAX_QUEUE_STEPS; i++) {
-        queueConfig.steps[i].relayMask = EEPROM.read(addr++) & RELAY_MASK_ALL;
-        EEPROM.get(addr, queueConfig.steps[i].duration);
-        addr += sizeof(uint32_t);
+    queueConfig.enabled = EEPROM.read(EEPROM_SCHEDULE_ADDR + 2) == 1;
+    int addr = EEPROM_SCHEDULE_ADDR + 3;
+    for (int i = 0; i < count; i++, addr += 5) {
+        QueueStep step;
+        step.relayMask = EEPROM.read(addr) & RELAY_MASK_ALL;
+        step.onMin = (uint16_t)(EEPROM.read(addr + 1) | (EEPROM.read(addr + 2) << 8));
+        step.offMin = (uint16_t)(EEPROM.read(addr + 3) | (EEPROM.read(addr + 4) << 8));
+        if (scheduleWindowValid(step.onMin, step.offMin)) {
+            queueConfig.steps[queueConfig.stepCount++] = step;
+        }
     }
 }
 
 void saveHybridConfig(void) {
-    EEPROM.write(EEPROM_HYBRID_CONFIG_ADDR, hybridLogic);
+    EEPROM.write(EEPROM_HYBRID_MAP_ADDR, EEPROM_HYBRID_MAP_MAGIC);
+    EEPROM.write(EEPROM_HYBRID_MAP_ADDR + 1, hybridAutoMask);
+    EEPROM.write(EEPROM_HYBRID_MAP_ADDR + 2, hybridQueueMask);
+    EEPROM.write(EEPROM_HYBRID_MAP_ADDR + 3, hybridManualStates);
+    EEPROM.write(EEPROM_HYBRID_MAP_ADDR + 4, eepromSum(EEPROM_HYBRID_MAP_ADDR, 4));
     commitEeprom();
 }
 
 void loadHybridConfig(void) {
-    hybridLogic = EEPROM.read(EEPROM_HYBRID_CONFIG_ADDR);
-    if (hybridLogic > 1) {
-        hybridLogic = 0;
+    hybridAutoMask = 0;
+    hybridQueueMask = 0;
+    hybridManualStates = 0;
+    if (EEPROM.read(EEPROM_HYBRID_MAP_ADDR) != EEPROM_HYBRID_MAP_MAGIC ||
+        EEPROM.read(EEPROM_HYBRID_MAP_ADDR + 4) != eepromSum(EEPROM_HYBRID_MAP_ADDR, 4)) {
+        return;
     }
+    const uint8_t autoMask = EEPROM.read(EEPROM_HYBRID_MAP_ADDR + 1);
+    const uint8_t queueMask = EEPROM.read(EEPROM_HYBRID_MAP_ADDR + 2);
+    if (!hybridOwnershipValid(autoMask, queueMask, RELAY_MASK_ALL)) {
+        return;
+    }
+    hybridAutoMask = autoMask;
+    hybridQueueMask = queueMask;
+    hybridManualStates = EEPROM.read(EEPROM_HYBRID_MAP_ADDR + 3) &
+                         hybridManualMask(autoMask, queueMask, RELAY_MASK_ALL);
 }
 
 void saveSensorSleep(void) {
@@ -381,6 +410,12 @@ void loadConfigFromEEPROM(void) {
     loadQueueConfig();
     loadHybridConfig();
     loadSensorSleep();
+    if (operationMode == MODE_HYBRID) {
+        for (int i = 0; i < RELAY_COUNT; i++) {
+            relayStates[i] = (hybridManualStates & (1u << i)) != 0;
+            digitalWrite(relayPins[i], relayStates[i] ? HIGH : LOW);
+        }
+    }
 }
 
 void eepromFlushAll(void) {

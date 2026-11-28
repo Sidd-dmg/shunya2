@@ -9,6 +9,8 @@
 #include "ota_service.h"
 #include "button.h"
 #include "link_test.h"
+#include "time_service.h"
+#include "schedule_logic.h"
 #include <ArduinoJson.h>
 #include <Arduino.h>
 #include <EEPROM.h>
@@ -18,10 +20,14 @@ static inline bool hasKey(JsonVariantConst value) {
     return !value.isNull();
 }
 
-/* Only these modes drive relays from the queue. Elsewhere a queue message
- * stores configuration and must not switch outputs. */
-static bool queueModeActive(void) {
-    return operationMode == MODE_QUEUE || operationMode == MODE_HYBRID;
+static void reportCommandError(const char *command, const char *detail) {
+    JsonDocument doc;
+    doc["command_error"] = command;
+    doc["detail"] = detail;
+    char buffer[192];
+    serializeJson(doc, buffer);
+    Serial.println(buffer);
+    mqttEnqueuePublish(mqtt_status_topic.c_str(), buffer, false);
 }
 
 static void handleModeCommand(JsonDocument &doc) {
@@ -29,33 +35,41 @@ static void handleModeCommand(JsonDocument &doc) {
     if (newMode > MODE_HYBRID) {
         return;
     }
-    bool graceful = false;
-    if (hasKey(doc["transition"])) {
-        graceful = (doc["transition"].as<String>() == "graceful");
-    }
-    transitionToMode(newMode, graceful);
+    transitionToMode(newMode);
     if (doc["auto_save"].as<bool>()) {
         saveModeConfig();
     }
     publishStatus();
 }
 
-static void handleManualCommand(JsonDocument &doc) {
+/* Manual mode, and the manual relays of Hybrid mode. */
+static void handleRelayCommand(JsonDocument &doc) {
+    const uint8_t allowed = userRelayMask();
     bool changed = false;
     if (hasKey(doc["all"])) {
-        requestAllRelays(doc["all"].as<bool>(), 0);
+        if (!doc["all"].as<bool>()) {
+            allRelaysOff();
+        } else {
+            for (int i = 0; i < RELAY_COUNT; i++) {
+                if (allowed & (1u << i)) requestRelay(i, true, 0);
+            }
+        }
         changed = true;
     }
     for (int i = 0; i < RELAY_COUNT; i++) {
         String relayKey = "relay" + String(i + 1);
-        if (hasKey(doc[relayKey])) {
-            requestRelay(i, doc[relayKey].as<bool>(), 0);
-            changed = true;
+        if (!hasKey(doc[relayKey])) {
+            continue;
         }
+        if (!(allowed & (1u << i))) {
+            reportCommandError("relay", "that relay is not manual in this mode");
+            continue;
+        }
+        requestRelay(i, doc[relayKey].as<bool>(), 0);
+        changed = true;
     }
     if (changed) {
-        relayWaitForIdle(200);
-        saveManualModeConfig();
+        saveUserRelayStates();
         publishStatus();
     }
 }
@@ -121,64 +135,56 @@ static void handleAutomationConfig(JsonDocument &doc) {
     publishStatus();
 }
 
+static bool addRelay(JsonVariantConst value, uint8_t &mask) {
+    const int relay = value.as<int>();
+    if (relay < 1 || relay > RELAY_COUNT) return false;
+    mask |= (uint8_t)(1u << (relay - 1));
+    return true;
+}
+
+static bool readRelayList(JsonVariantConst list, uint8_t &mask) {
+    mask = 0;
+    if (list.isNull()) return true;
+    if (!list.is<JsonArrayConst>()) return false;
+    for (JsonVariantConst value : list.as<JsonArrayConst>()) {
+        if (!addRelay(value, mask)) return false;
+    }
+    return true;
+}
+
+/* {"queue":{"steps":[{"relays":[1,2],"on":"18:00","off":"22:10"}]}}
+ * The whole schedule is accepted or none of it: a half-applied schedule could
+ * run a pump with nothing to stop it. */
 static void handleQueueConfig(JsonDocument &doc) {
     if (!hasKey(doc["queue"])) {
         return;
     }
-    const bool drives = queueModeActive();
-    queueRunning = false;
+    JsonObjectConst queueObj = doc["queue"].as<JsonObjectConst>();
+    JsonArrayConst steps = queueObj["steps"].as<JsonArrayConst>();
+    if (steps.isNull() || steps.size() > MAX_QUEUE_STEPS) {
+        reportCommandError("queue", "steps must be a list of at most 20 entries");
+        return;
+    }
+    QueueStep parsed[MAX_QUEUE_STEPS];
+    uint8_t count = 0;
+    for (JsonObjectConst step : steps) {
+        uint8_t mask = 0;
+        const bool relaysOk = hasKey(step["relays"]) ? readRelayList(step["relays"], mask)
+                                                     : addRelay(step["relay"], mask);
+        const int on = scheduleParseTime(step["on"] | "");
+        const int off = scheduleParseTime(step["off"] | "");
+        if (!relaysOk || mask == 0 || on < 0 || off < 0 ||
+            !scheduleWindowValid((uint16_t)on, (uint16_t)off)) {
+            reportCommandError("queue", "each step needs relays, and different on and off times as HH:MM");
+            return;
+        }
+        parsed[count++] = QueueStep{mask, (uint16_t)on, (uint16_t)off};
+    }
+    memcpy(queueConfig.steps, parsed, count * sizeof(QueueStep));
+    queueConfig.stepCount = count;
+    queueConfig.enabled = queueObj["enabled"] | true;
     queuePaused = false;
-    if (drives) {
-        requestAllRelays(false, 2);
-    }
-    JsonObject queueObj = doc["queue"];
-    queueConfig.loop = queueObj["loop"] | true;
-    queueConfig.autoStart = queueObj["auto_start"] | true;
-    if (hasKey(queueObj["steps"])) {
-        JsonArray steps = queueObj["steps"];
-        queueConfig.stepCount = 0;
-        for (JsonObject step : steps) {
-            if (queueConfig.stepCount >= MAX_QUEUE_STEPS) {
-                break;
-            }
-            queueConfig.steps[queueConfig.stepCount].relayMask = 0;
-            queueConfig.steps[queueConfig.stepCount].duration = 0;
-            if (hasKey(step["delay"])) {
-                queueConfig.steps[queueConfig.stepCount].duration = step["delay"];
-            } else if (hasKey(step["relays"])) {
-                uint8_t mask = 0;
-                for (uint8_t r : step["relays"].as<JsonArray>()) {
-                    if (r >= 1 && r <= RELAY_COUNT) {
-                        mask |= (1 << (r - 1));
-                    }
-                }
-                queueConfig.steps[queueConfig.stepCount].relayMask = mask;
-                queueConfig.steps[queueConfig.stepCount].duration = step["duration"];
-            } else if (hasKey(step["relay"])) {
-                uint8_t r = step["relay"];
-                if (r >= 1 && r <= RELAY_COUNT) {
-                    queueConfig.steps[queueConfig.stepCount].relayMask = (1 << (r - 1));
-                }
-                queueConfig.steps[queueConfig.stepCount].duration = step["duration"];
-            }
-            queueConfig.stepCount++;
-        }
-    }
     saveQueueConfig();
-    if (drives && queueConfig.stepCount > 0) {
-        queueRunning = true;
-        queuePaused = false;
-        currentQueueStep = 0;
-        queueStepStartTime = millis();
-        QueueStep &firstStep = queueConfig.steps[0];
-        if (firstStep.relayMask != 0) {
-            for (int i = 0; i < RELAY_COUNT; i++) {
-                if (firstStep.relayMask & (1 << i)) {
-                    requestRelay(i, true, 2);
-                }
-            }
-        }
-    }
     publishStatus();
 }
 
@@ -186,50 +192,37 @@ static void handleQueueControl(JsonDocument &doc) {
     String control = doc["queue_control"].as<String>();
     if (control == "pause") {
         pauseQueue();
-    } else if (control == "resume") {
+    } else if (control == "resume" || control == "restart") {
         resumeQueue();
+        queueConfig.enabled = true;
+        saveQueueConfig();
     } else if (control == "stop") {
-        queueRunning = false;
-        queuePaused = false;
-        queueConfig.autoStart = false;
+        queueConfig.enabled = false;
         saveQueueConfig();
-        if (queueModeActive()) {
-            requestAllRelays(false, 2);
-        }
-    } else if (control == "restart" && queueModeActive()) {
-        requestAllRelays(false, 2);
-        currentQueueStep = 0;
-        queueStepStartTime = millis();
-        queueRunning = true;
-        queuePaused = false;
-        queueConfig.autoStart = true;
-        saveQueueConfig();
-        QueueStep &firstStep = queueConfig.steps[0];
-        if (firstStep.relayMask != 0) {
-            for (int i = 0; i < RELAY_COUNT; i++) {
-                if (firstStep.relayMask & (1 << i)) {
-                    requestRelay(i, true, 2);
-                }
-            }
-        }
-    } else if (control == "enable_autostart") {
-        queueConfig.autoStart = true;
-        saveQueueConfig();
-    } else if (control == "disable_autostart") {
-        queueConfig.autoStart = false;
-        saveQueueConfig();
+    } else {
+        reportCommandError("queue_control", "use pause, resume, restart or stop");
+        return;
     }
     publishStatus();
 }
 
+/* {"hybrid":{"relays":{"manual":[1,2],"auto":[3,4],"queue":[5,6,7]}}}
+ * Unlisted relays are manual. "automation" and "queue" may come along. */
 static void handleHybridConfig(JsonDocument &doc) {
     if (!hasKey(doc["hybrid"])) {
         return;
     }
     JsonObject hybrid = doc["hybrid"];
-    if (hasKey(hybrid["logic"])) {
-        String logic = hybrid["logic"].as<String>();
-        hybridLogic = (logic == "OR" || logic == "or") ? 1 : 0;
+    if (hasKey(hybrid["relays"])) {
+        uint8_t manualMask = 0, autoMask = 0, queueMask = 0;
+        if (!readRelayList(hybrid["relays"]["manual"], manualMask) ||
+            !readRelayList(hybrid["relays"]["auto"], autoMask) ||
+            !readRelayList(hybrid["relays"]["queue"], queueMask) ||
+            (manualMask & (autoMask | queueMask)) != 0 ||
+            !applyHybridOwnership(autoMask, queueMask)) {
+            reportCommandError("hybrid", "relays are 1-7 and each may appear in one list");
+            return;
+        }
     }
     if (hasKey(hybrid["automation"])) {
         JsonDocument autoDoc;
@@ -241,8 +234,22 @@ static void handleHybridConfig(JsonDocument &doc) {
         queueDoc["queue"] = hybrid["queue"];
         handleQueueConfig(queueDoc);
     }
-    saveHybridConfig();
     publishStatus();
+}
+
+/* {"set_time":"2026-11-28 21:30:00"} (local) or a Unix time in seconds. */
+static void handleSetTime(JsonDocument &doc) {
+    uint32_t utc = 0;
+    bool ok;
+    if (doc["set_time"].is<const char *>()) {
+        ok = timeParseLocal(doc["set_time"].as<const char *>(), &utc);
+    } else {
+        utc = doc["set_time"].as<uint32_t>();
+        ok = utc != 0;
+    }
+    if (!ok || !timeWriteRtc(utc)) {
+        reportCommandError("set_time", "use YYYY-MM-DD HH:MM:SS from 2025 to 2099");
+    }
 }
 
 static void handleEventLogCommand(JsonDocument &doc) {
@@ -281,6 +288,10 @@ void processMqttCommandPayload(const char *payload, unsigned int length) {
     }
     if (doc["ota_check"].as<bool>()) {
         requestOtaCheck();
+        return;
+    }
+    if (hasKey(doc["set_time"])) {
+        handleSetTime(doc);
         return;
     }
     if (hasKey(doc["mode"])) {
@@ -328,7 +339,7 @@ void processMqttCommandPayload(const char *payload, unsigned int length) {
     }
     switch (operationMode) {
         case MODE_MANUAL:
-            handleManualCommand(doc);
+            handleRelayCommand(doc);
             break;
         case MODE_AUTOMATION:
             handleAutomationConfig(doc);
@@ -337,12 +348,9 @@ void processMqttCommandPayload(const char *payload, unsigned int length) {
             handleQueueConfig(doc);
             break;
         case MODE_HYBRID:
-            if (hasKey(doc["automation"])) {
-                handleAutomationConfig(doc);
-            }
-            if (hasKey(doc["queue"])) {
-                handleQueueConfig(doc);
-            }
+            handleAutomationConfig(doc);
+            handleQueueConfig(doc);
+            handleRelayCommand(doc);
             break;
         default:
             break;

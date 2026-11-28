@@ -60,11 +60,10 @@ static void checkForOTAUpdate(void) {
     }
 }
 
-static void performOTAUpdate(void) {
+static void downloadAndInstall(void) {
     if (WiFi.status() != WL_CONNECTED) {
         return;
     }
-    requestAllRelays(false, 0);
     HTTPClient http;
     secureClient.setInsecure();
     http.begin(secureClient, OTA_URL);
@@ -125,6 +124,17 @@ static void performOTAUpdate(void) {
                        "{\"ota_status\":\"success\"}", true);
     vTaskDelay(pdMS_TO_TICKS(1500));
     ESP.restart();
+}
+
+static void performOTAUpdate(void) {
+    if (WiFi.status() != WL_CONNECTED) {
+        return;
+    }
+    otaInProgress = true;
+    vTaskDelay(pdMS_TO_TICKS(100)); /* let a mode pass already running finish */
+    requestAllRelays(false, 0);
+    downloadAndInstall(); /* restarts the chip on success */
+    otaInProgress = false;
 }
 
 /* The Arduino core marks a new image valid before setup() runs, which leaves the

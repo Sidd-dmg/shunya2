@@ -1,6 +1,7 @@
 #include "display_link.h"
 #include "display_state.h"
 #include "hmi_ota.h"
+#include "rtc_clock.h"
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -85,6 +86,14 @@ static void requestRetransmit() {
     queueFrame(DISPLAY_MSG_LINK_RETRY, s_sequence++, nullptr, 0, true);
 }
 
+static void reportRtcTime() {
+    display_rtc_time_t report{};
+    uint32_t utc = 0;
+    report.valid = rtcClockRead(utc) ? 1 : 0;
+    report.utc_epoch = utc;
+    queueFrame(DISPLAY_MSG_RTC_TIME, s_sequence++, &report, sizeof(report), true);
+}
+
 static void onFrame(const display_frame_t *frame, void *) {
     if (frame->type == DISPLAY_MSG_LINK_RETRY) {
         resendLastFrame();
@@ -96,6 +105,17 @@ static void onFrame(const display_frame_t *frame, void *) {
         display_ack_t ack;
         memcpy(&ack, frame->payload, sizeof(ack));
         displayStateSetAck(ack);
+    } else if (frame->type == DISPLAY_MSG_RTC_REQUEST) {
+        reportRtcTime();
+    } else if (frame->type == DISPLAY_MSG_RTC_SET && frame->length == sizeof(uint32_t)) {
+        uint32_t utc;
+        memcpy(&utc, frame->payload, sizeof(utc));
+        if (rtcClockWrite(utc)) reportRtcTime();
+    } else if (frame->type == DISPLAY_MSG_PROGRAM &&
+               frame->length == sizeof(display_program_t)) {
+        display_program_t program;
+        memcpy(&program, frame->payload, sizeof(program));
+        displayStateSetProgram(program);
     } else if (frame->type == DISPLAY_MSG_HEARTBEAT) {
         displayStateSetLink(true);
     } else if (frame->type == DISPLAY_MSG_ECHO) {

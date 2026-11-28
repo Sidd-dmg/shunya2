@@ -8,6 +8,9 @@ static display_snapshot_t s_snapshot;
 static display_ack_t s_ack;
 static display_hmi_ota_status_t s_ota_status;
 static display_wifi_prov_t s_wifi_prov;
+static display_program_t s_program;
+static uint32_t s_program_at;
+static bool s_has_program;
 static bool s_has_snapshot;
 static bool s_link;
 static bool s_has_ack;
@@ -134,6 +137,31 @@ bool displayStateTakeWifiProv(display_wifi_prov_t &info) {
     if (available) {
         info = s_wifi_prov;
         s_has_wifi_prov = false;
+    }
+    xSemaphoreGive(s_mutex);
+    return available;
+}
+
+void displayStateSetProgram(const display_program_t &program) {
+    if (s_mutex && xSemaphoreTake(s_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        s_program = program;
+        if (s_program.window_count > DISPLAY_MAX_WINDOWS) {
+            s_program.window_count = DISPLAY_MAX_WINDOWS;
+        }
+        s_program_at = millis();
+        s_has_program = true;
+        xSemaphoreGive(s_mutex);
+    }
+}
+
+bool displayStateGetProgram(display_program_t &program, uint32_t &ageMs) {
+    if (!s_mutex || xSemaphoreTake(s_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return false;
+    }
+    ageMs = millis() - s_program_at;
+    const bool available = s_has_program && ageMs < DISPLAY_LINK_STALE_MS;
+    if (available) {
+        program = s_program;
     }
     xSemaphoreGive(s_mutex);
     return available;

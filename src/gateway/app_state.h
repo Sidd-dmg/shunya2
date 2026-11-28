@@ -16,23 +16,22 @@ extern uint8_t relayPins[RELAY_COUNT];
 extern uint8_t operationMode;
 extern AutomationRule autoRules[MAX_AUTO_RULES];
 extern QueueConfig queueConfig;
-extern uint8_t currentQueueStep;
-extern unsigned long queueStepStartTime;
-extern bool queueRunning;
 extern bool queuePaused;
 
 extern uint8_t wifi_flag;
 extern uint8_t ota_available;
 extern uint16_t sensorSleepSec;
 
-extern uint8_t hybridLogic;
+/* Hybrid ownership. Relays in neither mask are manual. */
+extern uint8_t hybridAutoMask;
+extern uint8_t hybridQueueMask;
+extern uint8_t hybridManualStates;
 extern bool automationActive;
 extern bool queueActive;
-extern bool hybridRelayStates[RELAY_COUNT];
-extern bool automationOwns[RELAY_COUNT];
 
 extern bool timeSync;
-extern unsigned long lastNTPSync;
+/* Stops the mode engine re-energising relays while an image downloads. */
+extern bool otaInProgress;
 
 extern String deviceMAC;
 extern String mqtt_client_id;

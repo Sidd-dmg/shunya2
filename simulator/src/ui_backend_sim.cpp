@@ -282,3 +282,8 @@ extern "C" uint16_t uiBackendSendCommand(uint8_t type, const void *payload, uint
 extern "C" uint32_t uiBackendMillis(void) {
     return s_gateway ? static_cast<uint32_t>(s_gateway->snapshot().uptime_ms) : 0;
 }
+
+/* The mock gateway models firmware that sends no schedule message. */
+extern "C" bool uiBackendGetProgram(display_program_t *, uint32_t *) {
+    return false;
+}

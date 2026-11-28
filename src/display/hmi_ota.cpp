@@ -9,6 +9,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <esp_heap_caps.h>
+#include <esp_ota_ops.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
@@ -291,6 +292,31 @@ void otaTask(void *) {
 }
 
 }  // namespace
+
+/* The Arduino core would mark a new image valid before setup() runs. */
+extern "C" bool verifyRollbackLater() { return true; }
+
+/* Keep a new image only once it talks to the gateway, which is what supplies
+ * the Wi-Fi details for the next update. A reset before then boots the old one. */
+void hmiOtaVerifyRunningImage(void) {
+    static bool decided = false;
+    if (decided) return;
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) != ESP_OK ||
+        state != ESP_OTA_IMG_PENDING_VERIFY) {
+        decided = true;
+        return;
+    }
+    if (millis() >= 30000UL && displayLinkConnected()) {
+        decided = true;
+        esp_ota_mark_app_valid_cancel_rollback();
+        Serial.println("[HMI OTA] image verified");
+    } else if (millis() >= 600000UL) {
+        decided = true;
+        Serial.println("[HMI OTA] no gateway link; rolling back");
+        esp_ota_mark_app_invalid_rollback_and_reboot();
+    }
+}
 
 void hmiOtaBegin(void) {
     if (s_queue) return;

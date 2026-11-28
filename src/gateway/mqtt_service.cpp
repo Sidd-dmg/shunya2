@@ -6,6 +6,9 @@
 #include "event_log.h"
 #include "diagnostics.h"
 #include "relay_control.h"
+#include "time_service.h"
+#include "mode_engine.h"
+#include "schedule_logic.h"
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
@@ -33,35 +36,6 @@ String getCurrentTimestamp(void) {
              timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
              timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
     return String(timestamp);
-}
-
-void processPendingNtp(void) {
-    if (WiFi.status() != WL_CONNECTED) {
-        return;
-    }
-    static unsigned long startedMs = 0;
-    static bool waiting = false;
-    const unsigned long now = millis();
-    if (!waiting) {
-        if (timeSync && (now - lastNTPSync < NTP_SYNC_INTERVAL_MS)) {
-            return;
-        }
-        /* configTime restarts SNTP, so give each attempt time to answer. */
-        if (startedMs != 0 && now - startedMs < 30000UL) {
-            return;
-        }
-        configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
-        startedMs = now;
-        waiting = true;
-    }
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo, 0)) {
-        timeSync = true;
-        lastNTPSync = now;
-        waiting = false;
-    } else if (now - startedMs >= 30000UL) {
-        waiting = false;
-    }
 }
 
 void mqttEnqueuePublish(const char *topic, const char *payload, bool retain) {
@@ -216,22 +190,31 @@ static bool buildAndPublishStatus(void) {
         node["ieee"] = ieeeStr;
     }
     xSemaphoreGive(nodesMutex);
+    doc["time_valid"] = timeIsValid();
+    if (timeIsValid()) {
+        doc["rtc_age_sec"] = timeSecondsSinceRtc();
+    }
     if (operationMode == MODE_QUEUE || operationMode == MODE_HYBRID) {
+        const int minute = timeMinuteOfDay();
+        const bool running = queueConfig.enabled && !queuePaused && minute >= 0;
         JsonObject queue = doc["queue"].to<JsonObject>();
-        queue["running"] = queueRunning;
+        queue["enabled"] = queueConfig.enabled;
         queue["paused"] = queuePaused;
-        queue["loop_enabled"] = queueConfig.loop;
-        queue["auto_start"] = queueConfig.autoStart;
+        queue["running"] = running;
         queue["total_steps"] = queueConfig.stepCount;
-        queue["current_step"] = queueRunning ? (int)currentQueueStep + 1 : 0;
         JsonArray stepsArr = queue["steps"].to<JsonArray>();
         for (int i = 0; i < queueConfig.stepCount; i++) {
+            const QueueStep &entry = queueConfig.steps[i];
             JsonObject step = stepsArr.add<JsonObject>();
             step["step"] = i + 1;
-            step["relay_mask"] = queueConfig.steps[i].relayMask;
-            step["duration"] = queueConfig.steps[i].duration;
-            step["type"] = (queueConfig.steps[i].relayMask == 0) ? "delay" : "relay";
-            step["active"] = (queueRunning && !queuePaused && (int)currentQueueStep == i);
+            step["relay_mask"] = entry.relayMask;
+            char text[6];
+            snprintf(text, sizeof(text), "%02u:%02u", (entry.onMin / 60) % 24, entry.onMin % 60);
+            step["on"] = text;
+            snprintf(text, sizeof(text), "%02u:%02u", (entry.offMin / 60) % 24, entry.offMin % 60);
+            step["off"] = text;
+            step["active"] = running &&
+                scheduleWindowActive(entry.onMin, entry.offMin, (uint16_t)minute);
         }
     }
     if (operationMode == MODE_AUTOMATION || operationMode == MODE_HYBRID) {
@@ -255,7 +238,15 @@ static bool buildAndPublishStatus(void) {
     }
     if (operationMode == MODE_HYBRID) {
         JsonObject hybrid = doc["hybrid"].to<JsonObject>();
-        hybrid["logic"] = hybridLogic ? "OR" : "AND";
+        JsonObject owners = hybrid["relays"].to<JsonObject>();
+        const char *names[] = {"manual", "auto", "queue"};
+        const uint8_t masks[] = {userRelayMask(), hybridAutoMask, hybridQueueMask};
+        for (int group = 0; group < 3; ++group) {
+            JsonArray list = owners[names[group]].to<JsonArray>();
+            for (int i = 0; i < RELAY_COUNT; ++i) {
+                if (masks[group] & (1u << i)) list.add(i + 1);
+            }
+        }
         hybrid["automation_active"] = automationActive;
         hybrid["queue_active"] = queueActive;
     }
@@ -290,7 +281,7 @@ void mqttTask(void *pvParameters) {
         if (wifi_flag != 2) {
             wifi_flag = 2;
         }
-        processPendingNtp();
+        timeServiceNtpTick();
         if (xSemaphoreTake(mqttMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             if (!mqttClient.connected()) {
                 bool connected = mqttClient.connect(mqtt_client_id.c_str(), MQTT_USER, MQTT_PASSWORD);

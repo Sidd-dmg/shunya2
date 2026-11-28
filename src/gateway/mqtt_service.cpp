@@ -11,11 +11,13 @@
 #include <ArduinoJson.h>
 #include <time.h>
 #include <Arduino.h>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
 static WiFiClient espClient;
 static PubSubClient mqttClient(espClient);
+static std::atomic<bool> s_statusRequested{false};
 
 bool mqttIsConnected(void) {
     return mqttClient.connected();
@@ -23,7 +25,7 @@ bool mqttIsConnected(void) {
 
 String getCurrentTimestamp(void) {
     struct tm timeinfo;
-    if (!getLocalTime(&timeinfo, 10)) {
+    if (!getLocalTime(&timeinfo, 0)) {
         return "N/A";
     }
     char timestamp[32];
@@ -37,15 +39,28 @@ void processPendingNtp(void) {
     if (WiFi.status() != WL_CONNECTED) {
         return;
     }
-    unsigned long now = millis();
-    if (timeSync && (now - lastNTPSync < NTP_SYNC_INTERVAL_MS)) {
-        return;
+    static unsigned long startedMs = 0;
+    static bool waiting = false;
+    const unsigned long now = millis();
+    if (!waiting) {
+        if (timeSync && (now - lastNTPSync < NTP_SYNC_INTERVAL_MS)) {
+            return;
+        }
+        /* configTime restarts SNTP, so give each attempt time to answer. */
+        if (startedMs != 0 && now - startedMs < 30000UL) {
+            return;
+        }
+        configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+        startedMs = now;
+        waiting = true;
     }
-    configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
     struct tm timeinfo;
-    if (getLocalTime(&timeinfo, 50)) {
+    if (getLocalTime(&timeinfo, 0)) {
         timeSync = true;
         lastNTPSync = now;
+        waiting = false;
+    } else if (now - startedMs >= 30000UL) {
+        waiting = false;
     }
 }
 
@@ -53,34 +68,64 @@ void mqttEnqueuePublish(const char *topic, const char *payload, bool retain) {
     if (!mqttPublishQueue || !topic || !payload) {
         return;
     }
-    /* MqttPublishItem is over 3 KB. Callers run on modeTask, otaTask and
-     * linkTestTask, whose stacks cannot absorb it, so stage the copy on the
-     * heap; xQueueSend takes its own copy before this returns. */
-    MqttPublishItem *item = (MqttPublishItem *)calloc(1, sizeof(MqttPublishItem));
-    if (!item) {
+    const size_t topicLength = strlen(topic);
+    const size_t payloadLength = strlen(payload);
+    if (payloadLength > UINT16_MAX) {
         return;
     }
-    strncpy(item->topic, topic, sizeof(item->topic) - 1);
-    strncpy(item->payload, payload, sizeof(item->payload) - 1);
+    MqttPublishItem *item = (MqttPublishItem *)malloc(
+        sizeof(MqttPublishItem) + topicLength + payloadLength + 2);
+    if (!item) {
+        diagnosticsLog("mqttTx", "FAIL no memory bytes=%u", (unsigned)payloadLength);
+        return;
+    }
+    item->topicLength = (uint16_t)topicLength;
+    item->payloadLength = (uint16_t)payloadLength;
     item->retain = retain;
-    xQueueSend(mqttPublishQueue, item, pdMS_TO_TICKS(50));
-    free(item);
+    memcpy(item->data, topic, topicLength + 1);
+    memcpy(item->data + topicLength + 1, payload, payloadLength + 1);
+    if (xQueueSend(mqttPublishQueue, &item, pdMS_TO_TICKS(50)) != pdTRUE) {
+        free(item);
+    }
+}
+
+bool mqttPublishNow(const char *topic, const char *payload, size_t length, bool retain) {
+    if (xSemaphoreTake(mqttMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return false;
+    }
+    bool published = false;
+    if (mqttClient.connected()) {
+        const uint8_t *bytes = (const uint8_t *)payload;
+        if (length + strlen(topic) + 16 < MQTT_CLIENT_BUFFER) {
+            published = mqttClient.publish(topic, bytes, length, retain);
+        } else if (mqttClient.beginPublish(topic, length, retain)) {
+            /* Larger than the client buffer: stream it instead of truncating. */
+            published = mqttClient.write(bytes, length) == length;
+            published = mqttClient.endPublish() && published;
+        }
+        diagnosticsLog("mqttTask", "publish topic=%s bytes=%u result=%s",
+                       topic, (unsigned)length, published ? "ok" : "FAIL");
+    }
+    xSemaphoreGive(mqttMutex);
+    return published;
 }
 
 static void mqttCallback(char *topic, byte *payload, unsigned int length) {
     (void)topic;
-    /* Only mqttTask dispatches PubSubClient callbacks, so one static staging
-     * item keeps this 3 KB copy off the stack. */
-    static MqttCmdItem item;
-    memset(&item, 0, sizeof(item));
     unsigned int n = length;
     if (n >= MQTT_CMD_PAYLOAD_MAX) {
         n = MQTT_CMD_PAYLOAD_MAX - 1;
     }
-    memcpy(item.payload, payload, n);
-    item.payload[n] = 0;
-    item.length = n;
+    MqttCmdItem *item = (MqttCmdItem *)malloc(sizeof(MqttCmdItem) + n + 1);
+    if (!item) {
+        diagnosticsLog("mqttRx", "FAIL no memory bytes=%u", n);
+        return;
+    }
+    memcpy(item->payload, payload, n);
+    item->payload[n] = 0;
+    item->length = n;
     if (xQueueSend(cmdQueue, &item, pdMS_TO_TICKS(20)) != pdTRUE) {
+        free(item);
         diagnosticsLog("mqttRx", "FAIL command queue full bytes=%u", n);
     } else {
         diagnosticsLog("mqttRx", "command queued bytes=%u depth=%u", n,
@@ -97,7 +142,7 @@ void mqttServiceBegin(void) {
      * than the task watchdog window starves IDLE0 and panics the chip. Keep the
      * socket timeout well under that window; a timed-out attempt just retries. */
     mqttClient.setSocketTimeout(3);
-    mqttClient.setBufferSize(4096);
+    mqttClient.setBufferSize(MQTT_CLIENT_BUFFER);
 }
 
 void publishSensorData(uint8_t nodeId, float temperature, float humidity, uint8_t batteryPercent) {
@@ -117,6 +162,11 @@ void publishSensorData(uint8_t nodeId, float temperature, float humidity, uint8_
 }
 
 void publishStatus(void) {
+    s_statusRequested.store(true);
+}
+
+/* Returns false if the node table was busy, so the caller retries. */
+static bool buildAndPublishStatus(void) {
     /* Relay commands are applied by the higher-priority relay task. Wait for
      * commands queued before this snapshot so mode/queue state and GPIO state
      * are reported atomically instead of one transition apart. */
@@ -146,6 +196,9 @@ void publishStatus(void) {
         relays.add(relayStates[i]);
     }
     JsonArray nodesArray = doc["nodes"].to<JsonArray>();
+    if (xSemaphoreTake(nodesMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return false;
+    }
     for (int i = 0; i < nodeCount; i++) {
         JsonObject node = nodesArray.add<JsonObject>();
         node["id"] = nodes[i].nodeId;
@@ -162,6 +215,7 @@ void publishStatus(void) {
         formatIeee(nodes[i].ieee, ieeeStr, sizeof(ieeeStr));
         node["ieee"] = ieeeStr;
     }
+    xSemaphoreGive(nodesMutex);
     if (operationMode == MODE_QUEUE || operationMode == MODE_HYBRID) {
         JsonObject queue = doc["queue"].to<JsonObject>();
         queue["running"] = queueRunning;
@@ -211,13 +265,15 @@ void publishStatus(void) {
     eventLog["topic"] = mqtt_event_log_topic;
     doc["ota_available"] = ota_available;
     doc["firmware_version"] = CURRENT_VERSION;
-    char *buffer = (char *)malloc(MQTT_PUB_PAYLOAD_MAX);
+    const size_t length = measureJson(doc);
+    char *buffer = (char *)malloc(length + 1);
     if (!buffer) {
-        return;
+        return false;
     }
-    serializeJson(doc, buffer, MQTT_PUB_PAYLOAD_MAX);
-    mqttEnqueuePublish(mqtt_status_topic.c_str(), buffer, true);
+    serializeJson(doc, buffer, length + 1);
+    mqttPublishNow(mqtt_status_topic.c_str(), buffer, length, true);
     free(buffer);
+    return true;
 }
 
 void mqttTask(void *pvParameters) {
@@ -225,11 +281,7 @@ void mqttTask(void *pvParameters) {
     unsigned long lastStatus = 0;
     for (;;) {
         if (WiFi.status() != WL_CONNECTED) {
-            if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-                wifi_flag = 1;
-                mqtt_flag = 0;
-                xSemaphoreGive(stateMutex);
-            }
+            wifi_flag = 1;
             WiFi.reconnect();
             diagnosticsLog("mqttTask", "Wi-Fi offline; reconnect requested");
             vTaskDelay(pdMS_TO_TICKS(5000));
@@ -241,11 +293,9 @@ void mqttTask(void *pvParameters) {
         processPendingNtp();
         if (xSemaphoreTake(mqttMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             if (!mqttClient.connected()) {
-                mqtt_flag = 0;
                 bool connected = mqttClient.connect(mqtt_client_id.c_str(), MQTT_USER, MQTT_PASSWORD);
                 if (connected) {
                     diagnosticsLog("mqttTask", "broker connected; subscribing");
-                    mqtt_flag = 1;
                     mqttClient.subscribe(mqtt_command_topic.c_str());
                     xSemaphoreGive(mqttMutex);
                     if (getEventLogCount() > 0) {
@@ -264,22 +314,21 @@ void mqttTask(void *pvParameters) {
                 xSemaphoreGive(mqttMutex);
             }
         }
-        MqttPublishItem item;
+        MqttPublishItem *item = nullptr;
         while (xQueueReceive(mqttPublishQueue, &item, 0) == pdTRUE) {
-            if (xSemaphoreTake(mqttMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                if (mqttClient.connected()) {
-                    const bool published =
-                        mqttClient.publish(item.topic, item.payload, item.retain);
-                    diagnosticsLog("mqttTask", "publish topic=%s bytes=%u result=%s",
-                                   item.topic, (unsigned)strlen(item.payload),
-                                   published ? "ok" : "FAIL");
-                }
-                xSemaphoreGive(mqttMutex);
-            }
+            mqttPublishNow(item->data, item->data + item->topicLength + 1,
+                           item->payloadLength, item->retain);
+            free(item);
         }
+        serviceEventLogUpload();
         if (millis() - lastStatus >= STATUS_PUBLISH_INTERVAL_MS) {
             publishStatus();
             lastStatus = millis();
+        }
+        if (mqttClient.connected() && s_statusRequested.exchange(false)) {
+            if (!buildAndPublishStatus()) {
+                s_statusRequested.store(true);
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }

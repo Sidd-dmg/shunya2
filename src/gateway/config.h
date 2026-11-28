@@ -5,7 +5,7 @@
 
 #include "shunya_zb.h"
 
-#define CURRENT_VERSION "4.2.1"
+#define CURRENT_VERSION "4.3.0"
 
 #define MQTT_SERVER   "82.112.230.108"
 #define MQTT_PORT     1883
@@ -87,6 +87,21 @@
 #define PROV_POP_PIN "abcd1234"
 
 #define MQTT_CMD_PAYLOAD_MAX 3072
-#define MQTT_PUB_PAYLOAD_MAX 3072
+/* PubSubClient buffer. Outbound messages that do not fit are streamed. */
+#define MQTT_CLIENT_BUFFER   4096
+
+#define EVENT_LOG_TRIM_BATCH 250
+#define EVENT_LOG_QUEUE_DEPTH 64
+
+/* A node is stale after the longer of the base window and this many report
+ * intervals, so long sleep intervals do not read as dead sensors. */
+#define AUTOMATION_STALE_MS     300000UL
+#define HYBRID_STALE_MS         60000UL
+#define STALE_REPORT_INTERVALS  3UL
+
+/* A freshly installed OTA image must reach the broker or it is rolled back. */
+#define OTA_VERIFY_MIN_UPTIME_MS 60000UL
+#define OTA_VERIFY_TIMEOUT_MS    600000UL
+#define OTA_STALL_TIMEOUT_MS     60000UL
 
 #endif

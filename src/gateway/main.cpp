@@ -44,13 +44,9 @@ void setup() {
     persistenceBegin();
     loadNodesFromEEPROM();
     /* A restored node has no sample age yet. Stamp it so the age display
-     * starts at this boot while the hub resends the last reading. */
+     * starts at this boot. Rules ignore it until the sensor reports. */
     for (uint8_t i = 0; i < nodeCount; ++i) {
         nodes[i].lastSeen = millis();
-        if (nodes[i].nodeId >= 1 && nodes[i].nodeId <= MAX_NODES) {
-            temps[nodes[i].nodeId - 1] = nodes[i].lastTemperature;
-            hums[nodes[i].nodeId - 1] = nodes[i].lastHumidity;
-        }
     }
     initializeAutomationRules();
     initializeQueueConfig();
@@ -65,18 +61,13 @@ void setup() {
             digitalWrite(relayPins[i], LOW);
             relayStates[i] = false;
         }
-    } else if (operationMode == MODE_QUEUE && queueConfig.stepCount > 0 && queueConfig.autoStart) {
+    } else if ((operationMode == MODE_QUEUE || operationMode == MODE_HYBRID) &&
+               queueConfig.stepCount > 0 && queueConfig.autoStart) {
         queueRunning = true;
         queuePaused = false;
         currentQueueStep = 0;
         queueStepStartTime = millis();
     }
-
-    control_states[0] = relayStates[0] ? 1 : 0;
-    control_states[1] = relayStates[1] ? 1 : 0;
-    control_states[2] = relayStates[2] ? 1 : 0;
-    control_states[3] = relayStates[3] ? 1 : 0;
-    control_states[4] = operationMode;
 
     if (!rtosCreatePrimitives()) {
         Serial.println("FATAL: FreeRTOS primitive creation failed");
@@ -91,8 +82,9 @@ void setup() {
     xTaskCreatePinnedToCore(displayRxTask, "displayRx", 6144, NULL, 3, NULL, 1);
     xTaskCreatePinnedToCore(relayTask, "relay", 4096, NULL, 4, NULL, 1);
     xTaskCreatePinnedToCore(modeTask, "mode", 8192, NULL, 2, NULL, 1);
+    /* Core 1: a long SPIFFS rewrite must not starve the watched IDLE0. */
+    xTaskCreatePinnedToCore(eventLogTask, "eventLog", 5120, NULL, 1, NULL, 1);
     linkTestBegin();
-    diagnosticsBegin();
     xTaskCreatePinnedToCore(linkTestTask, "linkTest", 6144, NULL, 1, NULL, 0);
     xTaskCreatePinnedToCore(diagnosticsTask, "diagnostics", 4096, NULL, 1, NULL, 0);
     hubRequestSetSleep(sensorSleepSec);
@@ -108,7 +100,6 @@ void setup() {
         }
     }
 
-    markFirmwareValid();
     Serial.println("Tasks started. Command topic: " + mqtt_command_topic);
 }
 

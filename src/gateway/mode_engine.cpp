@@ -8,8 +8,7 @@
 #include "display_link.h"
 #include "diagnostics.h"
 #include "button.h"
-#include "hub_link.h"
-#include "wifi_prov.h"
+#include <cstdlib>
 #include <Arduino.h>
 #include <cstring>
 
@@ -26,68 +25,74 @@ void saveNodeReadings(void) {
     s_nodeReadingSaveMs = now;
     saveNodesToEEPROM();
 }
+
+uint32_t staleWindowMs(uint32_t baseMs) {
+    const uint32_t byInterval =
+        (uint32_t)sensorSleepSec * 1000UL * STALE_REPORT_INTERVALS;
+    return byInterval > baseMs ? byInterval : baseMs;
 }
 
-void runManualMode(void) {}
+/* A rule may only act on a node that has reported since boot and recently. */
+const NodeInfo *freshNode(uint8_t nodeId, uint32_t windowMs) {
+    const int8_t index = findNodeById(nodeId);
+    if (index < 0 || !nodes[index].active || !nodes[index].live) return nullptr;
+    if (millis() - nodes[index].lastSeen > windowMs) return nullptr;
+    return &nodes[index];
+}
+
+/* Above max is on, below min is off, inside the band keeps the last state. */
+bool bandWantsOn(float value, float low, float high, bool lastState) {
+    if (value > high) return true;
+    if (value < low) return false;
+    return lastState;
+}
+
+bool ruleWantsOn(const AutomationRule &rule, const NodeInfo &node) {
+    const bool temp = rule.useTempControl &&
+        bandWantsOn(node.lastTemperature, rule.tempMin, rule.tempMax, rule.lastState);
+    const bool hum = rule.useHumControl &&
+        bandWantsOn(node.lastHumidity, rule.humMin, rule.humMax, rule.lastState);
+    if (rule.useTempControl && rule.useHumControl) {
+        return rule.logicOR ? (temp || hum) : (temp && hum);
+    }
+    return rule.useTempControl ? temp : hum;
+}
+
+/* Applies the 3 s debounce. Returns true when lastState changed. */
+bool updateRuleState(AutomationRule &rule, bool wantsOn) {
+    if (wantsOn == rule.lastState) return false;
+    const unsigned long now = millis();
+    if (rule.lastStateChange != 0 && now - rule.lastStateChange < 3000) return false;
+    rule.lastState = wantsOn;
+    rule.lastStateChange = now;
+    return true;
+}
+
+/* The relays were just forced off, so every rule has to decide again. */
+void rearmAutomationRules(void) {
+    for (int i = 0; i < MAX_AUTO_RULES; ++i) {
+        autoRules[i].lastState = false;
+        autoRules[i].lastStateChange = 0;
+    }
+    for (int i = 0; i < RELAY_COUNT; ++i) {
+        automationOwns[i] = false;
+        hybridRelayStates[i] = false;
+    }
+    automationActive = false;
+    queueActive = false;
+}
+}
 
 void runAutomationMode(void) {
-    uint8_t trig = 1;
+    const uint32_t window = staleWindowMs(AUTOMATION_STALE_MS);
     for (int i = 0; i < MAX_AUTO_RULES; i++) {
-        if (!autoRules[i].enabled) {
+        AutomationRule &rule = autoRules[i];
+        if (!rule.enabled || rule.relayId < 1 || rule.relayId > RELAY_COUNT) {
             continue;
         }
-        if (autoRules[i].relayId < 1 || autoRules[i].relayId > RELAY_COUNT) {
-            continue;
-        }
-        if (autoRules[i].nodeId < 1 || autoRules[i].nodeId > MAX_NODES) {
-            continue;
-        }
-        int8_t nodeIndex = findNodeById(autoRules[i].nodeId);
-        if (nodeIndex < 0 || !nodes[nodeIndex].active) {
-            continue;
-        }
-        if (millis() - nodes[nodeIndex].lastSeen > 300000UL) {
-            continue;
-        }
-        float temp = nodes[nodeIndex].lastTemperature;
-        float hum = nodes[nodeIndex].lastHumidity;
-        bool tempShouldActivate = false;
-        bool humShouldActivate = false;
-        if (autoRules[i].useTempControl) {
-            if (temp > autoRules[i].tempMax) {
-                tempShouldActivate = true;
-            } else if (temp < autoRules[i].tempMin) {
-                tempShouldActivate = false;
-            } else {
-                tempShouldActivate = autoRules[i].lastState;
-            }
-        }
-        if (autoRules[i].useHumControl) {
-            if (hum > autoRules[i].humMax) {
-                humShouldActivate = true;
-            } else if (hum < autoRules[i].humMin) {
-                humShouldActivate = false;
-            } else {
-                humShouldActivate = autoRules[i].lastState;
-            }
-        }
-        bool shouldActivate = false;
-        if (autoRules[i].useTempControl && autoRules[i].useHumControl) {
-            shouldActivate = autoRules[i].logicOR ? (tempShouldActivate || humShouldActivate)
-                                                  : (tempShouldActivate && humShouldActivate);
-        } else if (autoRules[i].useTempControl) {
-            shouldActivate = tempShouldActivate;
-        } else if (autoRules[i].useHumControl) {
-            shouldActivate = humShouldActivate;
-        }
-        if (shouldActivate != autoRules[i].lastState) {
-            unsigned long currentMillis = millis();
-            unsigned long timeSinceLastChange = currentMillis - autoRules[i].lastStateChange;
-            if (timeSinceLastChange >= 3000 || autoRules[i].lastStateChange == 0) {
-                requestRelay(autoRules[i].relayId - 1, shouldActivate, trig);
-                autoRules[i].lastState = shouldActivate;
-                autoRules[i].lastStateChange = currentMillis;
-            }
+        const NodeInfo *node = freshNode(rule.nodeId, window);
+        if (node && updateRuleState(rule, ruleWantsOn(rule, *node))) {
+            requestRelay(rule.relayId - 1, rule.lastState, 1);
         }
     }
 }
@@ -140,59 +145,19 @@ void runHybridMode(void) {
         automationOwns[i] = false;
     }
     automationActive = false;
+    const uint32_t window = staleWindowMs(HYBRID_STALE_MS);
     for (int i = 0; i < MAX_AUTO_RULES; i++) {
-        if (!autoRules[i].enabled) {
+        AutomationRule &rule = autoRules[i];
+        if (!rule.enabled || rule.relayId < 1 || rule.relayId > RELAY_COUNT) {
             continue;
         }
-        if (autoRules[i].relayId < 1 || autoRules[i].relayId > RELAY_COUNT) {
+        const NodeInfo *node = freshNode(rule.nodeId, window);
+        if (!node) {
             continue;
         }
-        int8_t nodeIndex = findNodeById(autoRules[i].nodeId);
-        if (nodeIndex < 0 || !nodes[nodeIndex].active) {
-            continue;
-        }
-        if (millis() - nodes[nodeIndex].lastSeen > 60000UL) {
-            continue;
-        }
-        float temp = nodes[nodeIndex].lastTemperature;
-        float hum = nodes[nodeIndex].lastHumidity;
-        bool tempShouldActivate = false;
-        bool humShouldActivate = false;
-        if (autoRules[i].useTempControl) {
-            if (temp > autoRules[i].tempMax) {
-                tempShouldActivate = true;
-            } else if (temp < autoRules[i].tempMin) {
-                tempShouldActivate = false;
-            } else {
-                tempShouldActivate = autoRules[i].lastState;
-            }
-        }
-        if (autoRules[i].useHumControl) {
-            if (hum > autoRules[i].humMax) {
-                humShouldActivate = true;
-            } else if (hum < autoRules[i].humMin) {
-                humShouldActivate = false;
-            } else {
-                humShouldActivate = autoRules[i].lastState;
-            }
-        }
-        bool shouldActivate = false;
-        if (autoRules[i].useTempControl && autoRules[i].useHumControl) {
-            shouldActivate = autoRules[i].logicOR ? (tempShouldActivate || humShouldActivate)
-                                                  : (tempShouldActivate && humShouldActivate);
-        } else if (autoRules[i].useTempControl) {
-            shouldActivate = tempShouldActivate;
-        } else if (autoRules[i].useHumControl) {
-            shouldActivate = humShouldActivate;
-        }
-        if (shouldActivate != autoRules[i].lastState) {
-            if (millis() - autoRules[i].lastStateChange >= 3000 || autoRules[i].lastStateChange == 0) {
-                autoRules[i].lastState = shouldActivate;
-                autoRules[i].lastStateChange = millis();
-            }
-        }
-        if (autoRules[i].lastState) {
-            automationOwns[autoRules[i].relayId - 1] = true;
+        updateRuleState(rule, ruleWantsOn(rule, *node));
+        if (rule.lastState) {
+            automationOwns[rule.relayId - 1] = true;
             automationActive = true;
         }
     }
@@ -323,6 +288,12 @@ void transitionToMode(uint8_t newMode, bool graceful) {
     if (oldMode != MODE_MANUAL || operationMode != MODE_MANUAL) {
         requestAllRelays(false, operationMode);
     }
+    rearmAutomationRules();
+    if (operationMode == MODE_MANUAL) {
+        /* Otherwise a reboot restores the states from the last Manual session. */
+        relayWaitForIdle(200);
+        saveManualModeConfig();
+    }
     if ((operationMode == MODE_QUEUE || operationMode == MODE_HYBRID) && queueConfig.stepCount > 0) {
         queueRunning = true;
         queuePaused = false;
@@ -344,64 +315,29 @@ void transitionToMode(uint8_t newMode, bool graceful) {
         }
         saveQueueConfig();
     }
-    control_states[4] = newMode;
-}
-
-void processControlRequest(uint8_t buttonId, uint8_t requestedState) {
-    switch (buttonId) {
-        case 5:
-            transitionToMode(requestedState, false);
-            break;
-        case 6:
-            if (requestedState == 1) {
-                enablePairingMode();
-            } else if (requestedState == 0) {
-                disablePairingMode();
-            } else if (requestedState == 2) {
-                resetPairedNodes();
-            }
-            control_states[buttonId - 1] = requestedState;
-            break;
-        case 7:
-            if (requestedState == 1) {
-                resetWiFiCredentials();
-            }
-            control_states[buttonId - 1] = requestedState;
-            break;
-        default:
-            break;
-    }
-    if (operationMode == MODE_MANUAL) {
-        /* IDs 5-7 are mode, pairing, and Wi-Fi on this queue. Relays 5-7
-         * are commanded from MQTT and the HMI, which use requestRelay(). */
-        if (buttonId >= 1 && buttonId <= 4) {
-            requestRelay(buttonId - 1, requestedState != 0, 0);
-            relayWaitForIdle(200);
-            saveManualModeConfig();
-        }
-    }
 }
 
 void relayTask(void *pvParameters) {
     (void)pvParameters;
     RelayCommand cmd;
     for (;;) {
-        while (xQueueReceive(relayQueue, &cmd, 0) == pdTRUE) {
-            if (xSemaphoreTake(relayMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                if (cmd.relayId == 0xFF) {
-                    for (int i = 0; i < RELAY_COUNT; i++) {
-                        applyRelayLocked(i, cmd.state, cmd.triggerSource);
-                    }
-                } else {
-                    applyRelayLocked(cmd.relayId, cmd.state, cmd.triggerSource);
-                }
-                xSemaphoreGive(relayMutex);
-            } else {
-                diagnosticsLog("relay/apply", "FAIL mutex timeout");
-            }
-            relayCommandApplied();
+        /* Blocking here costs no CPU and applies a command as soon as it is queued. */
+        if (xQueueReceive(relayQueue, &cmd, portMAX_DELAY) != pdTRUE) {
+            continue;
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        if (xSemaphoreTake(relayMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            if (cmd.relayId == 0xFF) {
+                for (int i = 0; i < RELAY_COUNT; i++) {
+                    applyRelayLocked(i, cmd.state, cmd.triggerSource);
+                }
+            } else {
+                applyRelayLocked(cmd.relayId, cmd.state, cmd.triggerSource);
+            }
+            xSemaphoreGive(relayMutex);
+        } else {
+            diagnosticsLog("relay/apply", "FAIL mutex timeout");
+        }
+        relayCommandApplied();
     }
 }
 
@@ -441,24 +377,23 @@ void sensorTask(void *pvParameters) {
                 }
                 memcpy(nodes[idx].ieee, item.ieee, 8);
                 nodes[idx].shortAddr = item.shortAddr;
-                nodes[idx].lqi = item.lqi;
+                if (item.lqi) {
+                    nodes[idx].lqi = item.lqi;
+                }
                 nodes[idx].active = true;
-                nodes[idx].lastSeen = millis();
-                if (item.type == SENSOR_EVT_LIST && item.hasReading) {
+                /* The hub lists every slot once a minute, dead sensors included,
+                 * and its stored reading can be old or zero after it reboots. So
+                 * the list never refreshes the age of a known node, and supplies
+                 * readings only for a node this gateway had lost. */
+                if (added || item.type == SENSOR_EVT_JOINED) {
+                    nodes[idx].lastSeen = millis();
+                }
+                if (added && item.hasReading) {
                     nodes[idx].lastTemperature = item.temperature;
                     nodes[idx].lastHumidity = item.humidity;
                     nodes[idx].batteryPercent = item.batteryPercent;
-                    if (nodes[idx].nodeId >= 1 && nodes[idx].nodeId <= MAX_NODES) {
-                        temps[nodes[idx].nodeId - 1] = item.temperature;
-                        hums[nodes[idx].nodeId - 1] = item.humidity;
-                    }
                 }
             }
-            const bool restored = idx >= 0 && item.type == SENSOR_EVT_LIST && item.hasReading;
-            const uint8_t restoredId = restored ? nodes[idx].nodeId : 0;
-            const float restoredTemp = restored ? item.temperature : 0;
-            const float restoredHum = restored ? item.humidity : 0;
-            const uint8_t restoredBattery = restored ? item.batteryPercent : BATTERY_PCT_UNKNOWN;
             xSemaphoreGive(nodesMutex);
             if (item.type == SENSOR_EVT_JOINED || added) {
                 diagnosticsLog("sensor", "joined node=%u short=0x%04X",
@@ -466,12 +401,6 @@ void sensorTask(void *pvParameters) {
                 s_nodeReadingSaveMs = millis();
                 saveNodesToEEPROM();
                 publishStatus();
-            } else if (restored) {
-                if (restoredId >= 1 && restoredId <= MAX_NODES) {
-                    publishSensorData(restoredId, restoredTemp, restoredHum, restoredBattery);
-                }
-                publishStatus();
-                saveNodeReadings();
             }
             continue;
         }
@@ -508,15 +437,12 @@ void sensorTask(void *pvParameters) {
         nodes[idx].batteryPercent = item.batteryPercent;
         nodes[idx].lastSeen = millis();
         nodes[idx].active = true;
+        nodes[idx].live = true;
         nodes[idx].lqi = item.lqi;
         if (item.shortAddr) {
             nodes[idx].shortAddr = item.shortAddr;
         }
         uint8_t nid = nodes[idx].nodeId;
-        if (nid >= 1 && nid <= MAX_NODES) {
-            temps[nid - 1] = item.temperature;
-            hums[nid - 1] = item.humidity;
-        }
         xSemaphoreGive(nodesMutex);
         if (adopted) {
             diagnosticsLog("sensor", "adopted node=%u from sensor data", nid);
@@ -535,26 +461,13 @@ void modeTask(void *pvParameters) {
     unsigned long lastDisplayTime = 0;
     unsigned long lastDisplayHeartbeat = 0;
     for (;;) {
-        /* MqttCmdItem is 3 KB and modeTask is its only consumer; keeping it in
-         * .bss leaves the stack free for the command handlers below. */
-        static MqttCmdItem cmd;
+        MqttCmdItem *cmd = nullptr;
         while (xQueueReceive(cmdQueue, &cmd, 0) == pdTRUE) {
-            processMqttCommandPayload(cmd.payload, cmd.length);
-        }
-        ControlRequest req;
-        while (xQueueReceive(controlQueue, &req, 0) == pdTRUE) {
-            processControlRequest(req.buttonId, req.requestedState);
+            processMqttCommandPayload(cmd->payload, cmd->length);
+            free(cmd);
         }
         displayProcessPendingCommands();
-        uint8_t currentMode = operationMode;
-        if (xSemaphoreTake(stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-            currentMode = operationMode;
-            xSemaphoreGive(stateMutex);
-        }
-        switch (currentMode) {
-            case MODE_MANUAL:
-                runManualMode();
-                break;
+        switch (operationMode) {
             case MODE_AUTOMATION:
                 runAutomationMode();
                 break;

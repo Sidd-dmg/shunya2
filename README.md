@@ -1,6 +1,6 @@
 # Shunya ESP-B Gateway
 
-Firmware **4.2.1** for a dual-MCU climate / irrigation controller. The HMI firmware is **1.3.0**.
+Firmware **4.3.0** for a dual-MCU climate / irrigation controller. The HMI firmware is **1.3.0**.
 
 The **gateway ESP32-S3** (4D Systems gen4, 16 MB flash) is the product brain: seven relays, MQTT, Wi-Fi provisioning, OTA, and four operating modes. An on-device **ESP32-C6** is the Zigbee coordinator. A separate **Waveshare ESP32-S3-Touch-LCD-7** is the 800×480 local HMI and communicates with the gateway over a reliable versioned UART protocol.
 
@@ -157,6 +157,7 @@ Each resource has one owner:
 | `displayRxTask` | 1 | Validate HMI frames and enqueue typed commands |
 | `linkTestTask` | 0 | USB-serial UART tests (hub + display) |
 | `relayTask` | 1 | GPIO writes only |
+| `eventLogTask` | 1 | Writes offline relay events to SPIFFS |
 | `modeTask` | 1 | MQTT and HMI commands, automation/queue/hybrid, pairing timeout, boot button |
 
 Incoming MQTT is copied onto `cmdQueue`; the callback does not touch GPIO, EEPROM, or HTTP.
@@ -658,7 +659,7 @@ python3 factory/flash.py --gateway COM20 --display COM12 --hub COM15 --sensor CO
 ## First boot
 
 1. Power S3 and C6 hub together (shared 3.3 V / 5 V as per PCB).
-2. Open the S3 serial monitor at 115200. You should see firmware `4.2.1` and the MQTT command topic.
+2. Open the S3 serial monitor at 115200. You should see firmware `4.3.0` and the MQTT command topic.
 3. If no Wi-Fi is stored, BLE provisioning starts. Provision SSID/password with PoP `abcd1234`.
 4. After STA gets an IP, MQTT connects using the MAC-based client id.
 5. C6 hub should form a Zigbee PAN. Sensors join only while pairing is open.
@@ -822,7 +823,7 @@ Keys are `relay1` through `relay7`. States are saved to EEPROM.
 
 ### Automation (mode 1)
 
-Hysteresis: above `max` → ON, below `min` → OFF, in band keeps last state. Optional AND/OR if both temp and humidity are set. 3 s debounce. Stale node (&gt; 5 minutes) is ignored.
+Hysteresis: above `max` → ON, below `min` → OFF, in band keeps last state. Optional AND/OR if both temp and humidity are set. 3 s debounce. A rule ignores a node that has not reported since boot, or whose last report is older than 5 minutes or three report intervals, whichever is longer.
 
 ```json
 {
@@ -891,7 +892,7 @@ Automation can lock a relay ON. The queue drives relays it does not own. Hybrid 
 }
 ```
 
-Hybrid stale window for sensors is **60 s** (automation-only is 5 minutes).
+Hybrid stale window for sensors is **60 s** (automation-only is 5 minutes), each stretched to three report intervals when that is longer. In Manual and Automation a `hybrid` or `queue_control` message stores settings but does not switch relays.
 
 ### OTA and logs
 
@@ -1313,9 +1314,13 @@ already exist. Never use a factory/merged binary as an OTA payload.
    gateway command topic. Confirm `ota_available` and `{MAC}/ota/status`.
 7. Publish `{"ota_update":true}` to install. The gateway turns all relays off,
    writes the inactive OTA partition, verifies completion and restarts.
-8. Confirm the boot banner/version, MQTT status and relay-safe state. The
-   firmware calls `esp_ota_mark_app_valid_cancel_rollback()` after a successful
-   boot.
+8. Confirm the boot banner/version, MQTT status and relay-safe state. From
+   4.3.0 a new image is marked valid only after 60 s of uptime with the broker
+   connected, then publishes `{"ota_status":"verified"}`. A reset before that, or
+   10 minutes without the broker, boots the previous image again.
+
+Only the gateway and HMI can be updated over the air. The hub and sensor
+images have a single application partition and no network.
 
 ### Publish an HMI OTA
 
@@ -1369,7 +1374,7 @@ already exist. Never use a factory/merged binary as an OTA payload.
 
 ## Offline event log
 
-While MQTT is **down**, relay edges are appended to SPIFFS `/event_log.jsonl` (max 5000 lines). On reconnect, logs are published to `{MAC}/event_log` in batches of 20. MQTT `event_log` commands can send, clear, or count without waiting for reconnect.
+While MQTT is **down**, relay edges are appended to SPIFFS `/event_log.jsonl` (max 5000 lines; the oldest 250 are dropped together when it fills). On reconnect, logs are published to `{MAC}/event_log` in batches of 20. MQTT `event_log` commands can send, clear, or count without waiting for reconnect.
 
 ---
 
@@ -1446,4 +1451,4 @@ Do not expose the MQTT port to the public internet. Rotate credentials in `confi
 
 This tree contains the Shunya gateway, Waveshare 7-inch HMI, ESP32-C6 Zigbee
 coordinator, ESP32-C6-MINI-1 SHT40 end device, and ESP32-H2 serial-input demo.
-Gateway version **4.2.1**; HMI version **1.3.0**.
+Gateway version **4.3.0**; HMI version **1.3.0**.

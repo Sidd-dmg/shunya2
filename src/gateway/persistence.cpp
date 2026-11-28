@@ -84,6 +84,7 @@ static void readNodeRecord(int address, NodeInfo &node) {
     node.lastTemperature = 0;
     node.lastHumidity = 0;
     node.lastSeen = 0;
+    node.live = false;
     node.batteryPercent = BATTERY_PCT_UNKNOWN;
 }
 
@@ -230,7 +231,6 @@ void loadManualModeConfig(void) {
         uint8_t state = EEPROM.read(EEPROM_MANUAL_RELAYS_ADDR + i);
         relayStates[i] = (state == 1);
         digitalWrite(relayPins[i], relayStates[i] ? HIGH : LOW);
-        if (i < 4) control_states[i] = relayStates[i] ? 1 : 0;
     }
 }
 
@@ -372,7 +372,11 @@ void loadConfigFromEEPROM(void) {
     if (operationMode > MODE_HYBRID) {
         operationMode = MODE_MANUAL;
     }
-    loadManualModeConfig();
+    /* Saved relay states belong to Manual mode. Energising them in any other
+     * mode leaves outputs on that nothing will switch off. */
+    if (operationMode == MODE_MANUAL) {
+        loadManualModeConfig();
+    }
     loadAutomationConfig();
     loadQueueConfig();
     loadHybridConfig();

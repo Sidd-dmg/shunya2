@@ -22,14 +22,7 @@ extern bool queueRunning;
 extern bool queuePaused;
 
 extern uint8_t wifi_flag;
-extern uint8_t mqtt_flag;
-extern uint8_t pair_mode;
 extern uint8_t ota_available;
-/* [0..3] mirror relays 1-4. [4] is the mode, [5] pairing, [6] provisioning.
- * Relays 5-7 live only in relayStates because those slots are already used. */
-extern uint8_t control_states[7];
-extern float temps[MAX_NODES];
-extern float hums[MAX_NODES];
 extern uint16_t sensorSleepSec;
 
 extern uint8_t hybridLogic;
@@ -40,7 +33,6 @@ extern bool automationOwns[RELAY_COUNT];
 
 extern bool timeSync;
 extern unsigned long lastNTPSync;
-extern bool otaInProgress;
 
 extern String deviceMAC;
 extern String mqtt_client_id;

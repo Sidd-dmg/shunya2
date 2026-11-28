@@ -13,10 +13,8 @@
 #include <cstring>
 
 void enablePairingMode(void) {
-    pair_mode = 1;
     pairingMode = true;
     pairingModeStartTime = millis();
-    control_states[5] = 1;
     hubRequestPairOpen((uint16_t)(PAIRING_MODE_DURATION_MS / 1000UL));
     displaySendSnapshot();
     publishStatus();
@@ -25,8 +23,6 @@ void enablePairingMode(void) {
 
 void disablePairingMode(void) {
     pairingMode = false;
-    pair_mode = 0;
-    control_states[5] = 0;
     hubRequestPairClose();
     displaySendSnapshot();
     publishStatus();

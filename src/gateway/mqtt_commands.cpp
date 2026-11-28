@@ -18,6 +18,12 @@ static inline bool hasKey(JsonVariantConst value) {
     return !value.isNull();
 }
 
+/* Only these modes drive relays from the queue. Elsewhere a queue message
+ * stores configuration and must not switch outputs. */
+static bool queueModeActive(void) {
+    return operationMode == MODE_QUEUE || operationMode == MODE_HYBRID;
+}
+
 static void handleModeCommand(JsonDocument &doc) {
     uint8_t newMode = doc["mode"];
     if (newMode > MODE_HYBRID) {
@@ -119,9 +125,12 @@ static void handleQueueConfig(JsonDocument &doc) {
     if (!hasKey(doc["queue"])) {
         return;
     }
+    const bool drives = queueModeActive();
     queueRunning = false;
     queuePaused = false;
-    requestAllRelays(false, 2);
+    if (drives) {
+        requestAllRelays(false, 2);
+    }
     JsonObject queueObj = doc["queue"];
     queueConfig.loop = queueObj["loop"] | true;
     queueConfig.autoStart = queueObj["auto_start"] | true;
@@ -156,7 +165,7 @@ static void handleQueueConfig(JsonDocument &doc) {
         }
     }
     saveQueueConfig();
-    if (queueConfig.stepCount > 0) {
+    if (drives && queueConfig.stepCount > 0) {
         queueRunning = true;
         queuePaused = false;
         currentQueueStep = 0;
@@ -184,8 +193,10 @@ static void handleQueueControl(JsonDocument &doc) {
         queuePaused = false;
         queueConfig.autoStart = false;
         saveQueueConfig();
-        requestAllRelays(false, 2);
-    } else if (control == "restart") {
+        if (queueModeActive()) {
+            requestAllRelays(false, 2);
+        }
+    } else if (control == "restart" && queueModeActive()) {
         requestAllRelays(false, 2);
         currentQueueStep = 0;
         queueStepStartTime = millis();
@@ -249,8 +260,8 @@ static void handleEventLogCommand(JsonDocument &doc) {
         serializeJson(resp, buffer);
         mqttEnqueuePublish(mqtt_event_log_topic.c_str(), buffer, false);
     } else if (cmd == "send_and_clear") {
-        sendEventLogs();
-        clearEventLogs();
+        /* Cleared only after every batch has been published. */
+        sendEventLogs(true);
     }
 }
 

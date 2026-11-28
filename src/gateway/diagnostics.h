@@ -5,7 +5,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-void diagnosticsBegin(void);
 void diagnosticsSetEnabled(bool enabled);
 bool diagnosticsEnabled(void);
 void diagnosticsLog(const char *process, const char *format, ...);

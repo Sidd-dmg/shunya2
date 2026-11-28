@@ -6,27 +6,27 @@
 #include <SPIFFS.h>
 #include <ArduinoJson.h>
 #include <Arduino.h>
+#include <atomic>
 #include <cstdlib>
+#include <time.h>
 
-#define EVENT_LOG_BATCH_BUFFER 4096
+static const char *EVENT_LOG_TMP = "/evt_tmp.jsonl";
 
-void initSPIFFS(void) {
-    if (!SPIFFS.begin(true)) {
-        Serial.println("SPIFFS mount failed! Formatting...");
-        SPIFFS.format();
-        if (!SPIFFS.begin(true)) {
-            Serial.println("SPIFFS mount failed after format!");
-            return;
-        }
-    }
-    Serial.printf("SPIFFS Total: %d bytes, Used: %d bytes\n",
-                  SPIFFS.totalBytes(), SPIFFS.usedBytes());
-    if (SPIFFS.exists("/evt_tmp.jsonl")) {
-        SPIFFS.remove("/evt_tmp.jsonl");
-    }
-}
+/* Counting lines means reading the whole file, and the count is wanted by every
+ * status message and screen snapshot. Count once at boot, then keep it here. */
+static std::atomic<uint32_t> s_count{0};
 
-uint32_t getEventLogCount(void) {
+enum UploadRequest : uint8_t { UPLOAD_NONE = 0, UPLOAD_SEND, UPLOAD_SEND_AND_CLEAR };
+static std::atomic<uint8_t> s_uploadRequest{UPLOAD_NONE};
+/* Upload progress, owned by mqttTask. */
+static bool s_uploading;
+static bool s_clearWhenSent;
+static size_t s_uploadOffset;
+static uint32_t s_uploadTotal;
+static uint32_t s_uploadSent;
+static int s_uploadBatch;
+
+static uint32_t countLogLines(void) {
     if (!SPIFFS.exists(EVENT_LOG_FILE)) {
         return 0;
     }
@@ -46,172 +46,252 @@ uint32_t getEventLogCount(void) {
     return count;
 }
 
-void logRelayEvent(uint8_t relayId, bool state, uint8_t triggerSource) {
-    if (mqttIsConnected()) {
-        return;
-    }
-    if (spiffsMutex && xSemaphoreTake(spiffsMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
-        return;
-    }
-    uint32_t count = getEventLogCount();
-    if (count >= EVENT_LOG_MAX_ENTRIES) {
-        const char *tmpFile = "/evt_tmp.jsonl";
-        File fRead = SPIFFS.open(EVENT_LOG_FILE, "r");
-        File fWrite = SPIFFS.open(tmpFile, "w");
-        if (fRead && fWrite) {
-            bool firstLine = true;
-            while (fRead.available()) {
-                String line = fRead.readStringUntil('\n');
-                line.trim();
-                if (line.length() == 0) {
-                    continue;
-                }
-                if (firstLine) {
-                    firstLine = false;
-                    continue;
-                }
-                fWrite.println(line);
-            }
-        }
-        if (fRead) {
-            fRead.close();
-        }
-        if (fWrite) {
-            fWrite.close();
-        }
-        SPIFFS.remove(EVENT_LOG_FILE);
-        SPIFFS.rename(tmpFile, EVENT_LOG_FILE);
-    }
-
-    const char *modeNames[] = {"manual", "automation", "queue", "hybrid"};
-    const char *sourceNames[] = {"manual", "automation", "queue", "hybrid"};
-    JsonDocument doc;
-    doc["relay_id"] = relayId + 1;
-    doc["state"] = state ? "ON" : "OFF";
-    doc["mode"] = modeNames[operationMode];
-    doc["trigger"] = sourceNames[triggerSource > 3 ? 0 : triggerSource];
-    doc["timestamp"] = getCurrentTimestamp();
-    doc["uptime_ms"] = millis();
-    JsonArray nodesArr = doc["nodes"].to<JsonArray>();
-    for (int i = 0; i < nodeCount; i++) {
-        if (nodes[i].active) {
-            JsonObject n = nodesArr.add<JsonObject>();
-            n["id"] = nodes[i].nodeId;
-            n["temp"] = nodes[i].lastTemperature;
-            n["hum"] = nodes[i].lastHumidity;
+void initSPIFFS(void) {
+    if (!SPIFFS.begin(true)) {
+        Serial.println("SPIFFS mount failed! Formatting...");
+        SPIFFS.format();
+        if (!SPIFFS.begin(true)) {
+            Serial.println("SPIFFS mount failed after format!");
+            return;
         }
     }
-    char buffer[512];
-    serializeJson(doc, buffer);
-    File f = SPIFFS.open(EVENT_LOG_FILE, "a");
-    if (f) {
-        f.println(buffer);
-        f.close();
+    Serial.printf("SPIFFS Total: %d bytes, Used: %d bytes\n",
+                  SPIFFS.totalBytes(), SPIFFS.usedBytes());
+    if (SPIFFS.exists(EVENT_LOG_TMP)) {
+        SPIFFS.remove(EVENT_LOG_TMP);
     }
-    if (spiffsMutex) {
-        xSemaphoreGive(spiffsMutex);
-    }
+    s_count.store(countLogLines());
 }
 
-void sendEventLogs(void) {
-    if (!mqttIsConnected()) {
-        return;
-    }
-    if (spiffsMutex && xSemaphoreTake(spiffsMutex, pdMS_TO_TICKS(500)) != pdTRUE) {
-        return;
-    }
-    if (!SPIFFS.exists(EVENT_LOG_FILE)) {
-        mqttEnqueuePublish(mqtt_event_log_topic.c_str(), "{\"status\":\"no_logs\"}", false);
-        if (spiffsMutex) {
-            xSemaphoreGive(spiffsMutex);
-        }
-        return;
-    }
-    uint32_t totalCount = getEventLogCount();
-    JsonDocument startDoc;
-    startDoc["status"] = "sending";
-    startDoc["total_count"] = totalCount;
-    startDoc["batch_size"] = EVENT_LOG_BATCH_SIZE;
-    char startBuf[128];
-    serializeJson(startDoc, startBuf);
-    mqttEnqueuePublish(mqtt_event_log_topic.c_str(), startBuf, false);
+uint32_t getEventLogCount(void) {
+    return s_count.load();
+}
 
-    File f = SPIFFS.open(EVENT_LOG_FILE, "r");
-    if (!f) {
-        if (spiffsMutex) {
-            xSemaphoreGive(spiffsMutex);
-        }
+void logRelayEvent(uint8_t relayId, bool state, uint8_t triggerSource) {
+    if (mqttIsConnected() || !eventLogQueue) {
         return;
     }
-    /* Batches serialize to several kilobytes, and modeTask reaches this from
-     * both the display and MQTT command paths. Keep them off its stack. */
-    char *buffer = (char *)malloc(EVENT_LOG_BATCH_BUFFER);
-    if (!buffer) {
-        f.close();
-        if (spiffsMutex) {
-            xSemaphoreGive(spiffsMutex);
-        }
-        return;
-    }
-    uint32_t sentCount = 0;
-    uint32_t batchCount = 0;
-    int batchIndex = 0;
-    JsonDocument batchDoc;
-    JsonArray batchArr = batchDoc["logs"].to<JsonArray>();
-    batchDoc["total"] = totalCount;
+    RelayLogItem item;
+    item.uptimeMs = millis();
+    item.epoch = (int64_t)time(nullptr);
+    item.relayId = relayId;
+    item.state = state ? 1 : 0;
+    item.triggerSource = triggerSource;
+    item.mode = operationMode;
+    xQueueSend(eventLogQueue, &item, 0);
+}
 
-    while (f.available()) {
-        String line = f.readStringUntil('\n');
+/* Drops the oldest entries in one pass. Rewriting a full log for every new
+ * entry would copy the whole file each time a relay moved. */
+static void trimLog(uint32_t drop) {
+    File source = SPIFFS.open(EVENT_LOG_FILE, "r");
+    File target = SPIFFS.open(EVENT_LOG_TMP, "w");
+    if (!source || !target) {
+        if (source) source.close();
+        if (target) target.close();
+        return;
+    }
+    uint32_t skipped = 0;
+    uint32_t kept = 0;
+    while (source.available()) {
+        String line = source.readStringUntil('\n');
         line.trim();
         if (line.length() == 0) {
             continue;
         }
-        JsonDocument entryDoc;
-        if (deserializeJson(entryDoc, line)) {
+        if (skipped < drop) {
+            skipped++;
             continue;
         }
-        batchArr.add(entryDoc.as<JsonObject>());
-        batchCount++;
-        sentCount++;
-        if (batchCount >= EVENT_LOG_BATCH_SIZE) {
-            batchDoc["batch_index"] = batchIndex++;
-            batchDoc["batch_count"] = batchCount;
-            serializeJson(batchDoc, buffer, EVENT_LOG_BATCH_BUFFER);
-            mqttEnqueuePublish(mqtt_event_log_topic.c_str(), buffer, false);
-            batchDoc.clear();
-            batchArr = batchDoc["logs"].to<JsonArray>();
-            batchDoc["total"] = totalCount;
-            batchCount = 0;
+        target.println(line);
+        if ((++kept % 64) == 0) {
+            vTaskDelay(1);
         }
     }
-    f.close();
-    if (batchCount > 0) {
-        batchDoc["batch_index"] = batchIndex;
-        batchDoc["batch_count"] = batchCount;
-        serializeJson(batchDoc, buffer, EVENT_LOG_BATCH_BUFFER);
-        mqttEnqueuePublish(mqtt_event_log_topic.c_str(), buffer, false);
+    source.close();
+    target.close();
+    SPIFFS.remove(EVENT_LOG_FILE);
+    SPIFFS.rename(EVENT_LOG_TMP, EVENT_LOG_FILE);
+    s_count.store(kept);
+}
+
+/* Same formats as getCurrentTimestamp(), for the moment the relay moved. */
+static void formatTimestamp(int64_t epoch, char *out, size_t size) {
+    const time_t when = (time_t)epoch;
+    struct tm info;
+    localtime_r(&when, &info);
+    if (info.tm_year <= (2016 - 1900) ||
+        strftime(out, size, "%Y-%m-%d %H:%M:%S", &info) == 0) {
+        strlcpy(out, "N/A", size);
     }
+}
+
+static void appendEvent(const RelayLogItem &item) {
+    static const char *names[] = {"manual", "automation", "queue", "hybrid"};
+    char timestamp[24];
+    formatTimestamp(item.epoch, timestamp, sizeof(timestamp));
+    JsonDocument doc;
+    doc["relay_id"] = item.relayId + 1;
+    doc["state"] = item.state ? "ON" : "OFF";
+    doc["mode"] = names[item.mode > 3 ? 0 : item.mode];
+    doc["trigger"] = names[item.triggerSource > 3 ? 0 : item.triggerSource];
+    doc["timestamp"] = timestamp;
+    doc["uptime_ms"] = item.uptimeMs;
+    JsonArray nodesArr = doc["nodes"].to<JsonArray>();
+    if (xSemaphoreTake(nodesMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        for (int i = 0; i < nodeCount; i++) {
+            if (nodes[i].active) {
+                JsonObject n = nodesArr.add<JsonObject>();
+                n["id"] = nodes[i].nodeId;
+                n["temp"] = nodes[i].lastTemperature;
+                n["hum"] = nodes[i].lastHumidity;
+            }
+        }
+        xSemaphoreGive(nodesMutex);
+    }
+
+    if (xSemaphoreTake(spiffsMutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        return;
+    }
+    if (s_count.load() >= EVENT_LOG_MAX_ENTRIES) {
+        trimLog(s_count.load() - EVENT_LOG_MAX_ENTRIES + EVENT_LOG_TRIM_BATCH);
+    }
+    File f = SPIFFS.open(EVENT_LOG_FILE, "a");
+    if (f) {
+        serializeJson(doc, f);
+        f.println();
+        f.close();
+        s_count.fetch_add(1);
+    }
+    xSemaphoreGive(spiffsMutex);
+}
+
+void eventLogTask(void *pvParameters) {
+    (void)pvParameters;
+    RelayLogItem item;
+    for (;;) {
+        if (xQueueReceive(eventLogQueue, &item, portMAX_DELAY) == pdTRUE) {
+            appendEvent(item);
+        }
+    }
+}
+
+void sendEventLogs(bool clearAfterwards) {
+    if (!mqttIsConnected()) {
+        return;
+    }
+    s_uploadRequest.store(clearAfterwards ? UPLOAD_SEND_AND_CLEAR : UPLOAD_SEND);
+}
+
+static bool publishLogDocument(JsonDocument &doc) {
+    const size_t length = measureJson(doc);
+    char *buffer = (char *)malloc(length + 1);
+    if (!buffer) {
+        return false;
+    }
+    serializeJson(doc, buffer, length + 1);
+    const bool sent = mqttPublishNow(mqtt_event_log_topic.c_str(), buffer, length, false);
     free(buffer);
-    JsonDocument done;
-    done["status"] = "complete";
-    done["sent_count"] = sentCount;
-    char doneBuf[128];
-    serializeJson(done, doneBuf);
-    mqttEnqueuePublish(mqtt_event_log_topic.c_str(), doneBuf, false);
-    if (spiffsMutex) {
-        xSemaphoreGive(spiffsMutex);
+    return sent;
+}
+
+/* Reads the next batch under the SPIFFS mutex. Returns false if it was busy. */
+static bool readBatch(JsonArray batch, uint32_t &read, bool &finished) {
+    if (xSemaphoreTake(spiffsMutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return false;
+    }
+    read = 0;
+    finished = true;
+    File f = SPIFFS.open(EVENT_LOG_FILE, "r");
+    if (f) {
+        f.seek(s_uploadOffset);
+        while (f.available() && read < EVENT_LOG_BATCH_SIZE) {
+            String line = f.readStringUntil('\n');
+            line.trim();
+            if (line.length() == 0) {
+                continue;
+            }
+            JsonDocument entry;
+            if (deserializeJson(entry, line)) {
+                continue;
+            }
+            batch.add(entry.as<JsonObject>());
+            read++;
+        }
+        s_uploadOffset = f.position();
+        finished = !f.available();
+        f.close();
+    }
+    xSemaphoreGive(spiffsMutex);
+    return true;
+}
+
+void serviceEventLogUpload(void) {
+    if (!mqttIsConnected()) {
+        s_uploading = false;
+        return;
+    }
+    const uint8_t request = s_uploadRequest.exchange(UPLOAD_NONE);
+    if (request != UPLOAD_NONE) {
+        s_clearWhenSent = request == UPLOAD_SEND_AND_CLEAR;
+        s_uploading = false;
+        if (!SPIFFS.exists(EVENT_LOG_FILE)) {
+            mqttEnqueuePublish(mqtt_event_log_topic.c_str(), "{\"status\":\"no_logs\"}", false);
+            return;
+        }
+        s_uploadOffset = 0;
+        s_uploadSent = 0;
+        s_uploadBatch = 0;
+        s_uploadTotal = s_count.load();
+        JsonDocument start;
+        start["status"] = "sending";
+        start["total_count"] = s_uploadTotal;
+        start["batch_size"] = EVENT_LOG_BATCH_SIZE;
+        s_uploading = publishLogDocument(start);
+        return;
+    }
+    if (!s_uploading) {
+        return;
+    }
+
+    JsonDocument doc;
+    JsonArray logs = doc["logs"].to<JsonArray>();
+    doc["total"] = s_uploadTotal;
+    uint32_t read = 0;
+    bool finished = false;
+    if (!readBatch(logs, read, finished)) {
+        return;
+    }
+    if (read > 0) {
+        doc["batch_index"] = s_uploadBatch++;
+        doc["batch_count"] = read;
+        if (!publishLogDocument(doc)) {
+            /* Keep the file: nothing may be cleared that did not leave. */
+            s_uploading = false;
+            return;
+        }
+        s_uploadSent += read;
+    }
+    if (finished) {
+        s_uploading = false;
+        JsonDocument done;
+        done["status"] = "complete";
+        done["sent_count"] = s_uploadSent;
+        if (publishLogDocument(done) && s_clearWhenSent) {
+            clearEventLogs();
+        }
     }
 }
 
 void clearEventLogs(void) {
-    if (spiffsMutex && xSemaphoreTake(spiffsMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
+    if (xSemaphoreTake(spiffsMutex, pdMS_TO_TICKS(200)) != pdTRUE) {
         return;
     }
     if (SPIFFS.exists(EVENT_LOG_FILE)) {
         SPIFFS.remove(EVENT_LOG_FILE);
     }
-    if (spiffsMutex) {
-        xSemaphoreGive(spiffsMutex);
-    }
+    s_count.store(0);
+    s_uploading = false;
+    xSemaphoreGive(spiffsMutex);
     mqttEnqueuePublish(mqtt_event_log_topic.c_str(), "{\"status\":\"cleared\"}", false);
 }

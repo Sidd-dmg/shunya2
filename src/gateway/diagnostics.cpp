@@ -25,11 +25,9 @@ void emit(const DiagnosticEvent &event) {
 
 }  // namespace
 
-void diagnosticsBegin(void) {
-    if (!s_queue) s_queue = xQueueCreate(48, sizeof(DiagnosticEvent));
-}
-
 void diagnosticsSetEnabled(bool enabled) {
+    /* The 8 KB trace queue exists only once tracing has been asked for. */
+    if (enabled && !s_queue) s_queue = xQueueCreate(48, sizeof(DiagnosticEvent));
     s_enabled = enabled;
     Serial.printf("[diagnosticApp] %s\n",
                   enabled ? "ENABLED - live process and link tracing" : "DISABLED");
@@ -80,7 +78,11 @@ void diagnosticsTask(void *) {
     DiagnosticEvent event;
     uint32_t last_health = 0;
     for (;;) {
-        if (s_queue && xQueueReceive(s_queue, &event, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (!s_queue) {
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        if (xQueueReceive(s_queue, &event, pdMS_TO_TICKS(100)) == pdTRUE) {
             emit(event);
         }
         const uint32_t now = millis();
@@ -88,13 +90,13 @@ void diagnosticsTask(void *) {
             last_health = now;
             Serial.printf(
                 "[DIAG %10lu] HEALTH            | mode=%u heap=%u "
-                "queues display=%u hubTx=%u relay=%u mqttCmd=%u diagDrop=%lu\n",
+                "queues display=%u hubTx=%u relay=%u mqttCmd=%u diagDrop=%lu minHeap=%u\n",
                 (unsigned long)now, operationMode, ESP.getFreeHeap(),
                 displayCmdQueue ? (unsigned)uxQueueMessagesWaiting(displayCmdQueue) : 0,
                 hubTxQueue ? (unsigned)uxQueueMessagesWaiting(hubTxQueue) : 0,
                 relayQueue ? (unsigned)uxQueueMessagesWaiting(relayQueue) : 0,
                 cmdQueue ? (unsigned)uxQueueMessagesWaiting(cmdQueue) : 0,
-                (unsigned long)s_dropped);
+                (unsigned long)s_dropped, ESP.getMinFreeHeap());
         }
     }
 }

@@ -14,17 +14,16 @@ extern SemaphoreHandle_t spiffsMutex;
 extern SemaphoreHandle_t eepromMutex;
 extern SemaphoreHandle_t displayUartMutex;
 extern SemaphoreHandle_t hubUartMutex;
-extern SemaphoreHandle_t stateMutex;
 extern SemaphoreHandle_t otaTriggerSemaphore;
 extern SemaphoreHandle_t otaCheckSemaphore;
 
 extern QueueHandle_t sensorQueue;
-extern QueueHandle_t controlQueue;
 extern QueueHandle_t mqttPublishQueue;
 extern QueueHandle_t relayQueue;
 extern QueueHandle_t cmdQueue;
 extern QueueHandle_t hubTxQueue;
 extern QueueHandle_t displayCmdQueue;
+extern QueueHandle_t eventLogQueue;
 
 bool rtosCreatePrimitives(void);
 

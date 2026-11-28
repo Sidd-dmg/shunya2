@@ -23,12 +23,7 @@ bool queueRunning = false;
 bool queuePaused = false;
 
 uint8_t wifi_flag = 0;
-uint8_t mqtt_flag = 0;
-uint8_t pair_mode = 0;
 uint8_t ota_available = 0;
-uint8_t control_states[7] = {0, 0, 0, 0, 0, 0, 0};
-float temps[MAX_NODES] = {0};
-float hums[MAX_NODES] = {0};
 uint16_t sensorSleepSec = SENSOR_SLEEP_DEFAULT_S;
 
 uint8_t hybridLogic = 0;
@@ -39,7 +34,6 @@ bool automationOwns[RELAY_COUNT] = {};
 
 bool timeSync = false;
 unsigned long lastNTPSync = 0;
-bool otaInProgress = false;
 
 String deviceMAC = "";
 String mqtt_client_id = "";

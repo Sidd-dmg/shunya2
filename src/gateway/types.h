@@ -15,6 +15,8 @@ typedef struct {
     float lastHumidity;
     unsigned long lastSeen;
     bool active;
+    /* RAM only: set by a sensor report received since this boot. */
+    bool live;
 } NodeInfo;
 
 typedef struct {
@@ -45,25 +47,34 @@ typedef struct {
 } QueueConfig;
 
 typedef struct {
-    uint8_t buttonId;
-    uint8_t requestedState;
-} ControlRequest;
-
-typedef struct {
-    char topic[128];
-    char payload[MQTT_PUB_PAYLOAD_MAX];
-    bool retain;
-} MqttPublishItem;
-
-typedef struct {
     uint8_t relayId;
     bool state;
     uint8_t triggerSource;
 } RelayCommand;
 
+/* Queued by pointer and sized to the message. `data` holds the topic, a NUL,
+ * the payload and a NUL. The receiver frees it. */
 typedef struct {
-    char payload[MQTT_CMD_PAYLOAD_MAX];
+    uint16_t topicLength;
+    uint16_t payloadLength;
+    bool retain;
+    char data[];
+} MqttPublishItem;
+
+/* A relay edge captured by relayTask and written to SPIFFS by eventLogTask. */
+typedef struct {
+    uint32_t uptimeMs;
+    int64_t epoch;
+    uint8_t relayId;
+    uint8_t state;
+    uint8_t triggerSource;
+    uint8_t mode;
+} RelayLogItem;
+
+/* Queued by pointer and sized to the message. The receiver frees it. */
+typedef struct {
     unsigned int length;
+    char payload[];
 } MqttCmdItem;
 
 typedef enum {

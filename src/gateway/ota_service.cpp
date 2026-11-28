@@ -64,7 +64,6 @@ static void performOTAUpdate(void) {
     if (WiFi.status() != WL_CONNECTED) {
         return;
     }
-    otaInProgress = true;
     requestAllRelays(false, 0);
     HTTPClient http;
     secureClient.setInsecure();
@@ -73,27 +72,30 @@ static void performOTAUpdate(void) {
     int httpCode = http.GET();
     if (httpCode != HTTP_CODE_OK) {
         http.end();
-        otaInProgress = false;
         return;
     }
     int contentLength = http.getSize();
+    if (contentLength <= 0) {
+        http.end();
+        return;
+    }
     const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
     if (update_partition == NULL) {
         http.end();
-        otaInProgress = false;
         Serial.println("No OTA partition found!");
         return;
     }
     esp_ota_handle_t ota_handle;
     if (esp_ota_begin(update_partition, contentLength, &ota_handle) != ESP_OK) {
         http.end();
-        otaInProgress = false;
         return;
     }
     WiFiClient *stream = http.getStreamPtr();
     size_t written = 0;
     uint8_t buff[512] = {0};
-    while (http.connected() && written < (size_t)contentLength) {
+    unsigned long lastDataMs = millis();
+    while (http.connected() && written < (size_t)contentLength &&
+           millis() - lastDataMs < OTA_STALL_TIMEOUT_MS) {
         size_t available = stream->available();
         if (available) {
             size_t toRead = available < sizeof(buff) ? available : sizeof(buff);
@@ -101,20 +103,22 @@ static void performOTAUpdate(void) {
             if (esp_ota_write(ota_handle, buff, bytesRead) != ESP_OK) {
                 esp_ota_abort(ota_handle);
                 http.end();
-                otaInProgress = false;
                 return;
             }
             written += bytesRead;
+            lastDataMs = millis();
         }
         vTaskDelay(1);
     }
     http.end();
-    if (written != (size_t)contentLength || esp_ota_end(ota_handle) != ESP_OK) {
-        otaInProgress = false;
+    if (written != (size_t)contentLength) {
+        esp_ota_abort(ota_handle);
+        return;
+    }
+    if (esp_ota_end(ota_handle) != ESP_OK) {
         return;
     }
     if (esp_ota_set_boot_partition(update_partition) != ESP_OK) {
-        otaInProgress = false;
         return;
     }
     mqttEnqueuePublish((deviceMAC + "/ota/status").c_str(),
@@ -123,15 +127,34 @@ static void performOTAUpdate(void) {
     ESP.restart();
 }
 
-void markFirmwareValid(void) {
-    esp_ota_img_states_t ota_state;
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    if (esp_ota_get_state_partition(running, &ota_state) == ESP_OK) {
-        if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
-            esp_ota_mark_app_valid_cancel_rollback();
-            mqttEnqueuePublish((deviceMAC + "/ota/status").c_str(),
-                               "{\"ota_status\":\"verified\"}", true);
-        }
+/* The Arduino core marks a new image valid before setup() runs, which leaves the
+ * bootloader's rollback with nothing to do. Returning true here defers that
+ * decision to verifyRunningImage(). The symbol must keep C linkage. */
+extern "C" bool verifyRollbackLater() { return true; }
+
+/* A new image is kept only once it reaches the broker, which is the path the
+ * next update would arrive by. Any reset before then boots the previous image. */
+static void verifyRunningImage(void) {
+    static bool decided = false;
+    if (decided) {
+        return;
+    }
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) != ESP_OK ||
+        state != ESP_OTA_IMG_PENDING_VERIFY) {
+        decided = true;
+        return;
+    }
+    if (millis() >= OTA_VERIFY_MIN_UPTIME_MS && mqttIsConnected()) {
+        decided = true;
+        esp_ota_mark_app_valid_cancel_rollback();
+        Serial.println("OTA image verified");
+        mqttEnqueuePublish((deviceMAC + "/ota/status").c_str(),
+                           "{\"ota_status\":\"verified\"}", true);
+    } else if (millis() >= OTA_VERIFY_TIMEOUT_MS) {
+        decided = true;
+        Serial.println("OTA image never reached the broker; rolling back");
+        esp_ota_mark_app_invalid_rollback_and_reboot();
     }
 }
 
@@ -143,6 +166,7 @@ void otaTask(void *pvParameters) {
     }
     unsigned long lastOTACheck = millis();
     for (;;) {
+        verifyRunningImage();
         if (xSemaphoreTake(otaTriggerSemaphore, pdMS_TO_TICKS(200)) == pdTRUE) {
             performOTAUpdate();
         }

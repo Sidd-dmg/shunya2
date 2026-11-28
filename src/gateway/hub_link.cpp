@@ -268,8 +268,6 @@ static void handleHubFrame(uint8_t cmd, const uint8_t *payload, uint8_t length) 
                 bool open = payload[0] != 0;
                 if (!open && pairingMode) {
                     pairingMode = false;
-                    pair_mode = 0;
-                    control_states[5] = 0;
                 }
             }
             break;
@@ -365,6 +363,12 @@ void hubRxTask(void *pvParameters) {
             }
             uint8_t cmd = rxBuffer[i + 1];
             uint8_t length = rxBuffer[i + 2];
+            /* A corrupt length can never complete inside rxBuffer and would
+             * stall the parser until reboot. Resynchronise instead. */
+            if (length > LINK_MAX_PAYLOAD) {
+                i++;
+                continue;
+            }
             int packetSize = 3 + length + 2;
             if (i + packetSize > rxCount) {
                 break;

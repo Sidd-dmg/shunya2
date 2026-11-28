@@ -11,7 +11,6 @@ static void SysProvEvent(arduino_event_t *sys_event) {
             Serial.print("\nConnected to WiFi! IP Address: ");
             Serial.println(IPAddress(sys_event->event_info.got_ip.ip_info.ip.addr));
             wifi_flag = 2;
-            control_states[6] = 0;
             break;
         case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
             Serial.println("\nDisconnected from WiFi");
@@ -19,7 +18,6 @@ static void SysProvEvent(arduino_event_t *sys_event) {
             break;
         case ARDUINO_EVENT_PROV_START:
             wifi_flag = 0;
-            control_states[6] = 1;
             Serial.println("\nProvisioning started");
             break;
         case ARDUINO_EVENT_PROV_CRED_RECV:

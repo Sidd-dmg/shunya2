@@ -76,7 +76,6 @@ void applyRelayLocked(uint8_t relayId, bool state, uint8_t triggerSource) {
     }
     relayStates[relayId] = state;
     digitalWrite(relayPins[relayId], state ? HIGH : LOW);
-    if (relayId < 4) control_states[relayId] = state ? 1 : 0;
     Serial.printf("Relay %d -> %s\n", relayId + 1, state ? "ON" : "OFF");
     diagnosticsLog("relay/apply", "relay=%u state=%s source=%u",
                    relayId + 1, state ? "ON" : "OFF", triggerSource);

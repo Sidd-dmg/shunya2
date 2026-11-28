@@ -348,7 +348,9 @@ static display_ack_status_t processCommand(const DisplayCommandItem &item) {
             if (item.length != sizeof(display_relay_command_t)) return DISPLAY_ACK_BAD_LENGTH;
             const display_relay_command_t *cmd = (const display_relay_command_t *)item.payload;
             if (cmd->relay_index != 0xFF && cmd->relay_index >= RELAY_COUNT) return DISPLAY_ACK_BAD_VALUE;
-            if (cmd->relay_index != 0xFF && operationMode != MODE_MANUAL) return DISPLAY_ACK_WRONG_MODE;
+            /* All-off is the only relay command accepted outside Manual. */
+            if (operationMode != MODE_MANUAL &&
+                (cmd->relay_index != 0xFF || cmd->state != 0)) return DISPLAY_ACK_WRONG_MODE;
             if (cmd->relay_index == 0xFF) requestAllRelays(cmd->state != 0, 0);
             else requestRelay(cmd->relay_index, cmd->state != 0, 0);
             if (operationMode == MODE_MANUAL) {
@@ -386,10 +388,6 @@ static display_ack_status_t processCommand(const DisplayCommandItem &item) {
                 --nodeCount;
                 memset(&nodes[nodeCount], 0, sizeof(nodes[nodeCount]));
             }
-            if (nodeId >= 1 && nodeId <= MAX_NODES) {
-                temps[nodeId - 1] = 0;
-                hums[nodeId - 1] = 0;
-            }
             xSemaphoreGive(nodesMutex);
             hubRequestForgetNode(nodeId, ieee);
             saveNodesToEEPROM();
@@ -425,6 +423,8 @@ static display_ack_status_t processCommand(const DisplayCommandItem &item) {
             else if (item.payload[0] == DISPLAY_QUEUE_RESUME) resumeQueue();
             else if (item.payload[0] == DISPLAY_QUEUE_STOP) {
                 queueRunning = false; queuePaused = false; requestAllRelays(false, 2);
+                /* Persist the stop, as MQTT does, so a reboot does not restart it. */
+                queueConfig.autoStart = false; saveQueueConfig();
             } else if (queueConfig.stepCount) {
                 currentQueueStep = 0; queueStepStartTime = millis(); queueRunning = true; queuePaused = false;
             }

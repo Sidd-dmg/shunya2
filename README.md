@@ -1372,8 +1372,10 @@ images have a single application partition and no network.
 6. On the HMI System tab press **HMI CHECK**. The gateway sends its active STA
    credentials over the physical UART; credentials are redacted from
    `diagnosticApp` and erased from HMI RAM after use.
-7. Press **HMI UPDATE**, confirm, and keep power applied while download/write
-   progress is shown. The HMI restarts after a successful `Update.end(true)`.
+7. Press **HMI UPDATE**, confirm, and keep power applied. From HMI 1.4.0 the
+   screen warns, then stays dark while the image is written and until the HMI
+   has restarted. A failed update turns it back on with the reason. The screen
+   running the update decides this, so updating *from* 1.3.0 stays lit.
 8. Confirm the HMI version, gateway link, touch operation and `[HMI PERF]`
    output after reboot.
 

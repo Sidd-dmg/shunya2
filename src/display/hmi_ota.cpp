@@ -2,6 +2,7 @@
 #include "display_config.h"
 #include "display_link.h"
 #include "display_state.h"
+#include "waveshare_panel.h"
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <Network.h>
@@ -220,6 +221,24 @@ bool readAvailableVersion(String &version, int &code) {
     return false;
 }
 
+/* Writing flash stalls the RGB panel's refresh, which shows as a glitching
+ * picture. Keep the screen dark meanwhile, and hold the LVGL lock so a touch on
+ * the dark screen cannot press anything. A failed update restores both; a
+ * successful one restarts, and panel startup turns the backlight on. */
+class ScreenOff {
+public:
+    ScreenOff() : locked_(waveshareLvglLock(-1)) { waveshareBacklight(false); }
+    ~ScreenOff() {
+        waveshareBacklight(true);
+        if (locked_) waveshareLvglUnlock();
+    }
+    ScreenOff(const ScreenOff &) = delete;
+    ScreenOff &operator=(const ScreenOff &) = delete;
+
+private:
+    bool locked_;
+};
+
 bool installFirmware(void) {
     HTTPClient http;
     const int code = httpsGet(HMI_FIRMWARE_URL, http);
@@ -232,6 +251,12 @@ bool installFirmware(void) {
         return false;
     }
     const int contentLength = http.getSize();
+    /* Said while the screen can still show it: a dark screen invites a power
+     * cycle in the middle of the write. */
+    report(3, 0, "Screen goes off to update. Keep power on");
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    /* Update.begin already erases flash, so go dark before it. */
+    ScreenOff screenOff;
     if (!Update.begin(contentLength > 0 ? (size_t)contentLength
                                        : UPDATE_SIZE_UNKNOWN)) {
         report(3, 2, "HMI OTA partition unavailable");

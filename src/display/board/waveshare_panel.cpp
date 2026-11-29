@@ -193,3 +193,8 @@ void waveshareLvglUnlock() {
         xSemaphoreGiveRecursive(s_lvgl_mutex);
     }
 }
+
+bool waveshareBacklight(bool on) {
+    auto *backlight = s_board ? s_board->getBacklight() : nullptr;
+    return backlight && (on ? backlight->on() : backlight->off());
+}
